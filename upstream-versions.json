@@ -2,8 +2,8 @@
   "shairport_sync": {
     "repo": "mikebrady/shairport-sync",
     "ref": "master",
-    "version": "5.6.2",
-    "commit": "0a34fbda83724cc06266aadcf7c88acc8fef4e7d"
+    "version": "5.6.3",
+    "commit": "7ce90d89529dd760488f20592a7cbff626672f6c"
   },
   "nqptp": {
     "repo": "mikebrady/nqptp",
