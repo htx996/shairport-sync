@@ -9,5 +9,10 @@
     "repo": "mikebrady/nqptp",
     "ref": "main",
     "commit": "ab8fb67483411640fd7f1e193889482f2421c37c"
+  },
+  "shairport_sync_experimental": {
+    "repo": "mikebrady/shairport-sync",
+    "ref": "development",
+    "commit": "bf1ba3bdeb743f83495e31ff011ff40fa43d737f"
   }
 }

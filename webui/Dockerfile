@@ -26,4 +26,4 @@ COPY upstream-versions.json ./upstream-versions.json
 VOLUME ["/config", "/data"]
 EXPOSE 8099
 
-CMD ["sh", "-c", "gunicorn --bind ${PANEL_HOST}:${PANEL_PORT} --workers 1 --threads 4 app:app"]
+CMD ["sh", "-c", "exec gunicorn --bind \"${PANEL_HOST}:${PANEL_PORT}\" --workers 1 --threads 4 app:app"]

@@ -150,28 +150,11 @@ docker compose up -d
 .github/workflows/docker-publish.yml
 ```
 
-触发方式：
+PR 会构建并启动稳定版和实验版两套镜像，并将测试镜像保存到 GitHub Actions Artifacts。合并到 `main`、推送 `v*` 标签，或在这些引用上手动选择 `publish`，会在稳定镜像通过测试后发布。日常手动运行只验证。
 
-- 推送到 `main` 或 `master`
-- 推送 `v*` tag
-- 手动运行 workflow
-- PR 会只测试和构建，不推送 Docker Hub
+`.github/workflows/upstream-sync.yml` 每小时比较锁定版本和上游分支。差异及比较链接出现在运行摘要里，由维护者审查后通过 PR 更新版本锁。
 
-上游自动检测：
-
-- `.github/workflows/upstream-sync.yml` 每小时自动检查 `mikebrady/shairport-sync` 的 `master`、最新 Release 版本号，以及 `mikebrady/nqptp` 的 `main`。
-- 如果 upstream commit 和官方版本号都没变，不会提交，也不会重新编译。
-- 如果 upstream commit 或官方版本号变了，workflow 会更新 `upstream-versions.json` 并推送一个提交，然后显式触发 Docker 镜像重新构建和发布。
-- 这不是把作者仓库 merge 进来；它只是锁定新的 upstream commit，让 Dockerfile 在构建时拉取这个版本并继续套用本项目的补丁。
-
-发布顺序：
-
-1. 跑 WebUI 配置生成测试。
-2. 校验 `docker-compose.yml`，检查两个服务的 host 网络和 `/dev/snd` 映射，以及接收端的 `SYS_NICE`。
-3. 按 `upstream-versions.json` 下载锁定版本的 `shairport.c`，确认 `config.model = strdup("ShairportSync")` 仍能被补丁命中。
-4. 构建 `linux/amd64` 的 shairport-sync 镜像。
-5. 构建 `linux/amd64` 的 WebUI 镜像。
-6. 只有前面成功，并且 Docker Hub secrets 存在，才推送到 Docker Hub。
+流水线检查 WebUI 与 Compose，编译两个容器，再验证 AirPlay 2 与 NQPTP 的 SMI、Bonjour 公告、D-Bus/MPRIS、重启前后设备 ID、NQPTP 退出处理及 WebUI HTTP。飞牛部署和 Apple 家庭实机验证见 [部署文档](DEPLOY.md#飞牛升级与家庭-app-验证)。
 
 在 GitHub 仓库的 `Settings -> Secrets and variables -> Actions` 添加：
 
@@ -306,7 +289,7 @@ config/shairport-sync.conf.bak
 配置生成测试：
 
 ```bash
-python3 -m pip install -r webui/requirements.txt
+python3 -m pip install -r webui/requirements.txt pytest
 PYTHONPATH=webui pytest webui/test_conf.py
 ```
 

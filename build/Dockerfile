@@ -1,11 +1,12 @@
 # syntax=docker/dockerfile:1
 
-FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS builder
+FROM debian:bookworm-slim AS builder
 
 ARG TARGETARCH=amd64
 ARG SHAIRPORT_SYNC_REF=master
 ARG NQPTP_REF=main
 ARG RAOP_AM_MODEL=""
+ARG ENABLE_MRP_RELAY=0
 
 RUN set -eux; \
     if [ "$TARGETARCH" != "amd64" ]; then \
@@ -38,6 +39,9 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
       libavutil-dev \
       libavcodec-dev \
       libavformat-dev \
+      libswresample-dev \
+      libglib2.0-dev \
+      python3-minimal \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
@@ -51,35 +55,15 @@ RUN set -eux; \
     make -j"$(nproc)"; \
     make DESTDIR=/opt/root install
 
+COPY build/patch-model.py /src/patch-model.py
+
 RUN set -eux; \
     git clone https://github.com/mikebrady/shairport-sync.git; \
     cd shairport-sync; \
     git checkout "$SHAIRPORT_SYNC_REF"; \
-    grep -n 'config.model = strdup("ShairportSync")' shairport.c || { \
-      echo "SPS_MODEL patch target not found. Actual config.model lines:" >&2; \
-      grep -n 'config\.model' shairport.c >&2 || true; \
-      exit 1; \
-    }; \
-    sed -i 's|config\.model = strdup("ShairportSync");|{ const char *_sps_m = getenv("SPS_MODEL");\n  config.model = strdup((_sps_m \&\& *_sps_m) ? _sps_m : "ShairportSync"); }|' shairport.c; \
-    grep -n 'getenv("SPS_MODEL")' shairport.c || { \
-      echo "SPS_MODEL patch self-check failed. Actual config.model lines:" >&2; \
-      grep -n 'config\.model' shairport.c >&2 || true; \
-      exit 1; \
-    }; \
-    case "$RAOP_AM_MODEL" in \
-      ""|"ShairportSync"|"AirPort10,115"|"AudioAccessory5,1"|"AudioAccessory1,2"|"AudioAccessory6,1"|"AppleTV6,2") ;; \
-      *) echo "Invalid RAOP_AM_MODEL: $RAOP_AM_MODEL" >&2; exit 1 ;; \
-    esac; \
-    if [ -n "$RAOP_AM_MODEL" ] && [ "$RAOP_AM_MODEL" != "ShairportSync" ]; then \
-      sed -i "s/am=ShairportSync/am=$RAOP_AM_MODEL/g" mdns.h; \
-      grep -n "am=$RAOP_AM_MODEL" mdns.h || { \
-        echo "RAOP am patch self-check failed. Actual am lines:" >&2; \
-        grep -n 'am=' mdns.h >&2 || true; \
-        exit 1; \
-      }; \
-    else \
-      grep -n 'am=ShairportSync' mdns.h; \
-    fi; \
+    python3 /src/patch-model.py . "$RAOP_AM_MODEL"; \
+    set --; \
+    if [ "$ENABLE_MRP_RELAY" = 1 ]; then set -- --with-mrp-relay; fi; \
     autoreconf -fi; \
     ./configure --prefix=/usr --sysconfdir=/etc \
       --with-alsa \
@@ -87,15 +71,20 @@ RUN set -eux; \
       --with-convolution \
       --with-avahi \
       --with-ssl=openssl \
-      --with-airplay-2; \
+      --with-airplay-2 \
+      --with-metadata \
+      --with-metadata-pipe \
+      --with-dbus-interface \
+      --with-mpris-interface "$@"; \
     make -j"$(nproc)"; \
     make DESTDIR=/opt/root install
 
-FROM --platform=linux/amd64 debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       alsa-utils \
       avahi-daemon \
+      avahi-utils \
       dbus \
       ca-certificates \
       tzdata \
@@ -114,6 +103,8 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
       libavutil57 \
       libavcodec59 \
       libavformat59 \
+      libswresample4 \
+      libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
 ENV TZ=Asia/Shanghai
@@ -121,7 +112,7 @@ ENV TZ=Asia/Shanghai
 COPY --from=builder /opt/root/ /
 COPY build/entrypoint.sh /usr/local/bin/entrypoint.sh
 
-RUN chmod +x /usr/local/bin/entrypoint.sh && mkdir -p /config /run/dbus
+RUN chmod +x /usr/local/bin/entrypoint.sh && mkdir -p /config /run/dbus && dbus-uuidgen --ensure
 
 VOLUME ["/config"]
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

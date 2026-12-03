@@ -2,133 +2,66 @@ name: Build and publish Docker images
 
 on:
   push:
-    branches:
-      - main
-      - master
-    tags:
-      - "v*"
+    branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the tested stable images (main or release tag)
+        type: boolean
+        default: false
 
-env:
-  AIRPLAY_IMAGE: airplay
-  WEBUI_IMAGE: airplay-panel
+permissions:
+  contents: read
 
 jobs:
   test:
-    name: Test configuration generator
+    name: WebUI and compose tests
     runs-on: ubuntu-latest
-    outputs:
-      shairport_sync_ref: ${{ steps.upstream.outputs.shairport_sync_ref }}
-      nqptp_ref: ${{ steps.upstream.outputs.nqptp_ref }}
     steps:
-      - name: Check out source
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - run: python -m pip install -r webui/requirements.txt pytest
+      - run: PYTHONPATH=webui pytest -q webui/test_conf.py
+      - run: docker compose config --quiet
+      - run: bash -n build/entrypoint.sh && bash -n build/smoke-test.sh
 
-      - name: Resolve upstream refs
+  docker:
+    name: Build and smoke test (${{ matrix.channel }})
+    runs-on: ubuntu-latest
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: ${{ fromJSON(github.event_name == 'pull_request' && '["stable","experimental"]' || '["stable"]') }}
+    env:
+      CHANNEL: ${{ matrix.channel }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Resolve locked refs
         id: upstream
         run: |
-          python - <<'PY' >> "$GITHUB_OUTPUT"
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json
+          import os
+          import re
           from pathlib import Path
 
           versions = json.loads(Path("upstream-versions.json").read_text())
-          print(f"shairport_sync_ref={versions['shairport_sync']['commit']}")
-          print(f"nqptp_ref={versions['nqptp']['commit']}")
+          experimental = os.environ["CHANNEL"] == "experimental"
+          target = "shairport_sync_experimental" if experimental else "shairport_sync"
+          for output, key in (("shairport_sync_ref", target), ("nqptp_ref", "nqptp")):
+              revision = versions[key]["commit"]
+              if not re.fullmatch(r"[0-9a-f]{40}", revision):
+                  raise SystemExit(f"Invalid commit for {key}")
+              print(f"{output}={revision}")
+          print(f"mrp={int(experimental)}")
           PY
-
-      - name: Install WebUI dependencies
-        run: python -m pip install -r webui/requirements.txt PyYAML
-
-      - name: Run configuration tests
-        run: PYTHONPATH=webui pytest webui/test_conf.py
-
-      - name: Validate compose YAML
-        run: |
-          python - <<'PY'
-          import yaml
-          from pathlib import Path
-
-          data = yaml.safe_load(Path("docker-compose.yml").read_text())
-          for name in ("shairport-sync", "webui"):
-              service = data["services"][name]
-              assert service["network_mode"] == "host"
-              assert "/dev/snd:/dev/snd" in service["devices"]
-          assert "SYS_NICE" in data["services"]["shairport-sync"]["cap_add"]
-          PY
-
-      - name: Verify upstream shairport-sync model patch still applies
-        run: |
-          set -eux
-          curl -fsSL https://raw.githubusercontent.com/mikebrady/shairport-sync/${{ steps.upstream.outputs.shairport_sync_ref }}/shairport.c -o /tmp/shairport.c
-          grep -n 'config.model = strdup("ShairportSync")' /tmp/shairport.c || {
-            echo "SPS_MODEL patch target not found. Actual config.model lines:" >&2
-            grep -n 'config\.model' /tmp/shairport.c >&2 || true
-            exit 1
-          }
-          sed -i 's|config\.model = strdup("ShairportSync");|{ const char *_sps_m = getenv("SPS_MODEL");\n  config.model = strdup((_sps_m \&\& *_sps_m) ? _sps_m : "ShairportSync"); }|' /tmp/shairport.c
-          grep -n 'getenv("SPS_MODEL")' /tmp/shairport.c || {
-            echo "SPS_MODEL patch self-check failed. Actual config.model lines:" >&2
-            grep -n 'config\.model' /tmp/shairport.c >&2 || true
-            exit 1
-          }
-
-  docker:
-    name: Build and publish images
-    runs-on: ubuntu-latest
-    needs: test
-    env:
-      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-      DOCKERHUB_NAMESPACE: ${{ secrets.DOCKERHUB_NAMESPACE }}
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Resolve Docker Hub namespace
-        id: names
-        run: |
-          set -eu
-          namespace="${DOCKERHUB_NAMESPACE:-$DOCKERHUB_USERNAME}"
-          if [ -z "$namespace" ]; then
-            namespace="local"
-          fi
-          echo "namespace=$namespace" >> "$GITHUB_OUTPUT"
-
-      - name: Log in to Docker Hub
-        if: ${{ github.event_name != 'pull_request' && env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != '' }}
-        uses: docker/login-action@v3
-        with:
-          username: ${{ env.DOCKERHUB_USERNAME }}
-          password: ${{ env.DOCKERHUB_TOKEN }}
-
-      - name: Metadata for shairport-sync image
-        id: airplay_meta
-        uses: docker/metadata-action@v5
-        with:
-          images: docker.io/${{ steps.names.outputs.namespace }}/${{ env.AIRPLAY_IMAGE }}
-          tags: |
-            type=raw,value=latest,enable=${{ github.ref_name == 'main' || github.ref_name == 'master' }}
-            type=sha,prefix=
-            type=ref,event=tag
-
-      - name: Metadata for WebUI image
-        id: webui_meta
-        uses: docker/metadata-action@v5
-        with:
-          images: docker.io/${{ steps.names.outputs.namespace }}/${{ env.WEBUI_IMAGE }}
-          tags: |
-            type=raw,value=latest,enable=${{ github.ref_name == 'main' || github.ref_name == 'master' }}
-            type=sha,prefix=
-            type=ref,event=tag
 
       - name: Build shairport-sync image
         uses: docker/build-push-action@v6
@@ -136,20 +69,64 @@ jobs:
           context: .
           file: build/Dockerfile
           platforms: linux/amd64
-          push: ${{ github.event_name != 'pull_request' && env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != '' }}
-          tags: ${{ steps.airplay_meta.outputs.tags }}
-          labels: ${{ steps.airplay_meta.outputs.labels }}
+          load: true
+          tags: airplay-ci:${{ matrix.channel }}
           build-args: |
-            SHAIRPORT_SYNC_REF=${{ needs.test.outputs.shairport_sync_ref }}
-            NQPTP_REF=${{ needs.test.outputs.nqptp_ref }}
-            RAOP_AM_MODEL=
+            SHAIRPORT_SYNC_REF=${{ steps.upstream.outputs.shairport_sync_ref }}
+            NQPTP_REF=${{ steps.upstream.outputs.nqptp_ref }}
+            ENABLE_MRP_RELAY=${{ steps.upstream.outputs.mrp }}
 
       - name: Build WebUI image
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: ./webui/Dockerfile
+          file: webui/Dockerfile
           platforms: linux/amd64
-          push: ${{ github.event_name != 'pull_request' && env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != '' }}
-          tags: ${{ steps.webui_meta.outputs.tags }}
-          labels: ${{ steps.webui_meta.outputs.labels }}
+          load: true
+          tags: airplay-panel-ci:stable
+
+      - name: Test built images
+        run: bash build/smoke-test.sh "airplay-ci:$CHANNEL" airplay-panel-ci:stable
+
+      - name: Export test images
+        if: github.event_name == 'pull_request'
+        run: docker save "airplay-ci:$CHANNEL" airplay-panel-ci:stable | gzip -1 > "$CHANNEL-images.tar.gz"
+
+      - name: Upload test images for NAS verification
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nas-${{ matrix.channel }}
+          path: ${{ matrix.channel }}-images.tar.gz
+          compression-level: 0
+          retention-days: 7
+
+      - name: Publish tested stable images
+        if: >-
+          matrix.channel == 'stable' &&
+          (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)) &&
+          (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DOCKERHUB_NAMESPACE: ${{ secrets.DOCKERHUB_NAMESPACE }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$DOCKERHUB_USERNAME" || -z "$DOCKERHUB_TOKEN" ]]; then
+            echo "::warning::Docker Hub credentials are missing; the tested images were not published."
+            exit 0
+          fi
+          namespace="${DOCKERHUB_NAMESPACE:-$DOCKERHUB_USERNAME}"
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+          tags=("${GITHUB_SHA:0:7}")
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            tags+=("$GITHUB_REF_NAME")
+          else
+            tags+=(latest)
+          fi
+          for tag in "${tags[@]}"; do
+            docker tag airplay-ci:stable "$namespace/airplay:$tag"
+            docker tag airplay-panel-ci:stable "$namespace/airplay-panel:$tag"
+            docker push "$namespace/airplay:$tag"
+            docker push "$namespace/airplay-panel:$tag"
+          done
