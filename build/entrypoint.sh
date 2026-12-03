@@ -1,9 +1,14 @@
-#!/bin/sh
+#!/bin/bash
 set -eu
 
 CONFIG_DIR="${CONFIG_DIR:-/config}"
 CONFIG_FILE="${SHAIRPORT_CONFIG:-$CONFIG_DIR/shairport-sync.conf}"
 MODEL_ENV="$CONFIG_DIR/model.env"
+export SPS_DEVICE_ID_FILE="${SPS_DEVICE_ID_FILE:-$CONFIG_DIR/airplay-device-id}"
+AVAHI_MODE="${AVAHI_MODE:-auto}"
+ENABLE_NQPTP="${ENABLE_NQPTP:-1}"
+RUNTIME_DIR=/run/shairport-sync
+children=()
 
 ensure_first_run_files() {
   mkdir -p "$CONFIG_DIR"
@@ -53,50 +58,124 @@ load_model_env() {
   export SPS_MODEL
 }
 
-start_avahi_if_needed() {
-  if [ -S /var/run/dbus/system_bus_socket ]; then
-    echo "avahi mode: using host D-Bus/Avahi sockets; container avahi-daemon will not be started"
-    return 0
+cleanup() {
+  if (( ${#children[@]} )); then
+    kill "${children[@]}" 2>/dev/null || true
+    wait "${children[@]}" 2>/dev/null || true
+  fi
+}
+
+wait_for() {
+  local message="$1"
+  shift
+  local attempt
+  for ((attempt = 0; attempt < 20; attempt++)); do
+    if "$@" >/dev/null 2>&1; then
+      return
+    fi
+    sleep 0.25
+  done
+  echo "$message" >&2
+  return 1
+}
+
+start_avahi() {
+  local host_bus=/run/dbus/system_bus_socket
+  if [[ "$AVAHI_MODE" = auto ]]; then
+    if [[ -S "$host_bus" ]]; then
+      AVAHI_MODE=host
+    else
+      AVAHI_MODE=container
+    fi
   fi
 
-  echo "avahi mode: no host D-Bus socket detected; starting container dbus-daemon and avahi-daemon"
-  mkdir -p /run/dbus
-  if [ ! -S /run/dbus/system_bus_socket ]; then
-    dbus-daemon --system --fork
-  fi
-  avahi-daemon --daemonize --no-drop-root
+  case "$AVAHI_MODE" in
+    host)
+      echo "avahi mode: using host D-Bus/Avahi sockets; container avahi-daemon will not be started"
+      ;;
+    container)
+      if [[ -S "$host_bus" ]]; then
+        echo "avahi mode: remove the host D-Bus and Avahi mounts before starting a container responder" >&2
+        return 1
+      fi
+      echo "avahi mode: starting container dbus-daemon and avahi-daemon"
+      export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$RUNTIME_DIR/system-bus"
+      dbus-daemon --system --nofork --nopidfile --address="$DBUS_SYSTEM_BUS_ADDRESS" &
+      children+=("$!")
+      wait_for "container system D-Bus failed to start" test -S "$RUNTIME_DIR/system-bus"
+      avahi-daemon --no-chroot --no-drop-root &
+      children+=("$!")
+      ;;
+    *)
+      echo "invalid AVAHI_MODE: $AVAHI_MODE (auto, host or container expected)" >&2
+      return 1
+      ;;
+  esac
+
+  wait_for "Avahi is unavailable on the $AVAHI_MODE system bus; check Avahi and the D-Bus socket" \
+    dbus-send --system --print-reply --reply-timeout=500 --dest=org.freedesktop.Avahi \
+      / org.freedesktop.Avahi.Server.GetVersionString
+}
+
+start_media_bus() {
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=$RUNTIME_DIR/media-bus"
+  dbus-daemon --session --nofork --nopidfile --address="$DBUS_SESSION_BUS_ADDRESS" &
+  children+=("$!")
+  wait_for "private media D-Bus failed to start" test -S "$RUNTIME_DIR/media-bus"
 }
 
 start_nqptp() {
-  echo "starting nqptp; it must have exclusive UDP 319/320 access for AirPlay 2 timing"
-  nqptp &
-  NQPTP_PID="$!"
-  export NQPTP_PID
-  sleep 1
-  if ! kill -0 "$NQPTP_PID" 2>/dev/null; then
-    echo "nqptp failed to stay running; check whether UDP 319/320 are already in use" >&2
-    exit 1
-  fi
+  case "$ENABLE_NQPTP" in
+    0)
+      echo "not starting nqptp; external AirPlay 2 timing requires shared IPC and a compatible NQPTP"
+      ;;
+    1)
+      echo "starting nqptp; it must have exclusive UDP 319/320 access for AirPlay 2 timing"
+      nqptp &
+      local nqptp_pid=$!
+      children+=("$nqptp_pid")
+      sleep 1
+      if ! kill -0 "$nqptp_pid" 2>/dev/null; then
+        echo "nqptp failed to stay running; check whether UDP 319/320 are already in use" >&2
+        return 1
+      fi
+      ;;
+    *)
+      echo "invalid ENABLE_NQPTP: $ENABLE_NQPTP (0 or 1 expected)" >&2
+      return 1
+      ;;
+  esac
 }
 
-cleanup() {
-  if [ -n "${NQPTP_PID:-}" ] && kill -0 "$NQPTP_PID" 2>/dev/null; then
-    kill "$NQPTP_PID" 2>/dev/null || true
-  fi
-}
-trap cleanup INT TERM EXIT
+trap cleanup EXIT
+trap 'exit 0' INT TERM
 
 ensure_first_run_files
 load_model_env
 echo "shairport-sync model identifier: $SPS_MODEL"
 
-if [ ! -f "$CONFIG_FILE" ]; then
-  echo "missing config file: $CONFIG_FILE" >&2
-  exit 1
-fi
-
-start_avahi_if_needed
+install -d -m 0700 "$RUNTIME_DIR"
+rm -f "$RUNTIME_DIR/system-bus" "$RUNTIME_DIR/media-bus"
+start_avahi
+start_media_bus
 start_nqptp
 
 echo "starting shairport-sync with config: $CONFIG_FILE"
-exec shairport-sync -c "$CONFIG_FILE" -m avahi -v
+shairport-sync -c "$CONFIG_FILE" -m avahi -v --dbus-default-message-bus=session &
+children+=("$!")
+
+# Also let Docker's restart policy react to a failed timing, mDNS or D-Bus helper.
+# The old exec-based launcher left the receiver running when NQPTP died.
+for pid in "${children[@]}"; do
+  if ! kill -0 "$pid" 2>/dev/null; then
+    echo "AirPlay container process $pid exited during startup" >&2
+    exit 1
+  fi
+done
+if wait -n -p exited_pid; then
+  status=0
+else
+  status=$?
+fi
+echo "AirPlay container process ${exited_pid:-unknown} exited (status $status)" >&2
+exit 1

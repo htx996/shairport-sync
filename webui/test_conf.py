@@ -282,3 +282,29 @@ def test_realtime_volume_does_not_persist_unsaved_settings(monkeypatch):
     assert response.get_json()["ok"] is True
     assert persisted == []
     assert applied[0]["volume_percent"] == 86
+
+
+def test_cross_origin_post_is_rejected(monkeypatch):
+    monkeypatch.delenv("PANEL_PASSWORD", raising=False)
+    monkeypatch.setattr(app_module, "restart_shairport", lambda: {"ok": True})
+    with app_module.app.test_client() as client:
+        assert client.post("/api/restart", headers={"Origin": "https://other.example"}).status_code == 403
+        assert client.post("/api/restart", headers={"Origin": "http://localhost"}).get_json() == {"ok": True}
+
+
+def test_panel_accepts_non_ascii_basic_auth(monkeypatch):
+    import base64
+
+    monkeypatch.setenv("PANEL_USER", "管理员")
+    monkeypatch.setenv("PANEL_PASSWORD", "测试密码")
+    credentials = base64.b64encode("管理员:测试密码".encode()).decode()
+    with app_module.app.test_client() as client:
+        assert client.get("/api/config").status_code == 401
+        assert client.get("/api/config", headers={"Authorization": f"Basic {credentials}"}).status_code == 200
+
+
+def test_non_object_json_cannot_overwrite_settings(monkeypatch):
+    monkeypatch.delenv("PANEL_PASSWORD", raising=False)
+    with app_module.app.test_client() as client:
+        assert client.post("/api/save", json=[]).status_code == 400
+        assert client.post("/api/save", json=["bad"]).status_code == 400

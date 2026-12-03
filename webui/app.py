@@ -12,8 +12,9 @@ import time
 import wave
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-from flask import Flask, Response, jsonify, render_template, request
+from flask import Flask, Response, abort, jsonify, render_template, request
 
 try:
     import docker
@@ -55,7 +56,7 @@ def load_shairport_sync_version() -> str:
         version = clean_version(data.get("shairport_sync", {}).get("version"))
         if version:
             return version
-    return "5.2.2"
+    return "unknown"
 
 
 SHAIRPORT_SYNC_VERSION = load_shairport_sync_version()
@@ -69,7 +70,7 @@ MODELS = [
     {
         "id": "AirPort10,115",
         "label": "AirPort Express",
-        "detail": "兼容性最好，推荐",
+        "detail": "AirPort Express 图标",
     },
     {
         "id": "AudioAccessory5,1",
@@ -127,6 +128,7 @@ ALSA_DEVICE_RE = re.compile(r"^(default|(?:plug)?hw:[A-Za-z0-9_.:-]+(?:,[A-Za-z0
 BRIDGE_NAME_RE = re.compile(r"^br\d+$")
 
 app = Flask(__name__, template_folder=str(APP_DIR / "templates"))
+app.config["MAX_CONTENT_LENGTH"] = 512 * 1024
 
 
 def _auth_response() -> Response:
@@ -145,13 +147,28 @@ def require_basic_auth() -> Response | None:
 
     expected_user = os.environ.get("PANEL_USER", "admin")
     auth = request.authorization
-    if not auth:
+    if not auth or auth.type != "basic":
         return _auth_response()
 
-    user_ok = hmac.compare_digest(auth.username or "", expected_user)
-    password_ok = hmac.compare_digest(auth.password or "", expected_password)
+    user_ok = hmac.compare_digest((auth.username or "").encode(), expected_user.encode())
+    password_ok = hmac.compare_digest((auth.password or "").encode(), expected_password.encode())
     if not (user_ok and password_ok):
         return _auth_response()
+    return None
+
+
+@app.before_request
+def reject_cross_origin_writes() -> Response | None:
+    if request.method != "POST":
+        return None
+    origin = request.headers.get("Origin")
+    if origin:
+        try:
+            source = urlsplit(origin)
+            if source.scheme not in {"http", "https"} or source.netloc.lower() != request.host.lower():
+                return Response("Cross-origin panel request rejected\n", 403)
+        except ValueError:
+            return Response("Invalid Origin\n", 403)
     return None
 
 
@@ -168,7 +185,7 @@ def escape_libconfig_string(value: Any) -> str:
 def clamp_int(value: Any, low: int, high: int, default: int) -> int:
     try:
         number = int(float(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         number = default
     return max(low, min(high, number))
 
@@ -178,7 +195,7 @@ def clamp_float(value: Any, low: float, high: float, default: float) -> float:
         number = float(value)
     except (TypeError, ValueError):
         number = default
-    return max(low, min(high, number))
+    return max(low, min(high, number)) if math.isfinite(number) else default
 
 
 def normalize_yes_no(value: Any, default: str = "no") -> str:
@@ -387,8 +404,10 @@ def load_settings() -> dict[str, Any]:
     data: dict[str, Any] = {}
     if SETTINGS_PATH.exists():
         try:
-            data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
+            stored = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+            if isinstance(stored, dict):
+                data = stored
+        except (OSError, ValueError):
             data = {}
     model = read_model_env()
     if model:
@@ -718,7 +737,10 @@ def apply_hardware_volume(settings: dict[str, Any]) -> dict[str, Any]:
 
 def request_payload() -> dict[str, Any]:
     if request.is_json:
-        return request.get_json(silent=True) or {}
+        data = request.get_json()
+        if not isinstance(data, dict):
+            abort(400, description="Expected a JSON object.")
+        return data
     return request.form.to_dict()
 
 

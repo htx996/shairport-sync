@@ -15,6 +15,9 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
       tzdata \
     && rm -rf /var/lib/apt/lists/*
 
+ARG SHAIRPORT_SYNC_VERSION
+ENV SHAIRPORT_SYNC_VERSION=${SHAIRPORT_SYNC_VERSION}
+
 WORKDIR /app
 COPY webui/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
@@ -26,4 +29,4 @@ COPY upstream-versions.json ./upstream-versions.json
 VOLUME ["/config", "/data"]
 EXPOSE 8099
 
-CMD ["sh", "-c", "gunicorn --bind ${PANEL_HOST}:${PANEL_PORT} --workers 1 --threads 4 app:app"]
+CMD ["sh", "-c", "exec gunicorn --bind \"${PANEL_HOST}:${PANEL_PORT}\" --workers 1 --threads 4 app:app"]
