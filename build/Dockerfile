@@ -55,12 +55,18 @@ RUN set -eux; \
     make -j"$(nproc)"; \
     make DESTDIR=/opt/root install
 
-COPY build/patch-model.py /src/patch-model.py
+COPY build/patch-model.py build/nas-device-id.h /src/
+COPY build/patches/20ccd642-dacp-http-bounds.patch /src/
 
 RUN set -eux; \
     git clone https://github.com/mikebrady/shairport-sync.git; \
     cd shairport-sync; \
     git checkout "$SHAIRPORT_SYNC_REF"; \
+    if [ "$(git rev-parse HEAD)" = "7ce90d89529dd760488f20592a7cbff626672f6c" ]; then \
+      git apply --check /src/20ccd642-dacp-http-bounds.patch; \
+      git apply /src/20ccd642-dacp-http-bounds.patch; \
+    fi; \
+    cp /src/nas-device-id.h .; \
     python3 /src/patch-model.py . "$RAOP_AM_MODEL"; \
     set --; \
     if [ "$ENABLE_MRP_RELAY" = 1 ]; then set -- --with-mrp-relay; fi; \
@@ -112,7 +118,9 @@ ENV TZ=Asia/Shanghai
 COPY --from=builder /opt/root/ /
 COPY build/entrypoint.sh /usr/local/bin/entrypoint.sh
 
-RUN chmod +x /usr/local/bin/entrypoint.sh && mkdir -p /config /run/dbus && dbus-uuidgen --ensure
+RUN chmod +x /usr/local/bin/entrypoint.sh && mkdir -p /config /run/dbus \
+    && adduser --system --group --no-create-home shairport-sync \
+    && dbus-uuidgen --ensure
 
 VOLUME ["/config"]
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

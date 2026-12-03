@@ -4,6 +4,7 @@ set -eu
 CONFIG_DIR="${CONFIG_DIR:-/config}"
 CONFIG_FILE="${SHAIRPORT_CONFIG:-$CONFIG_DIR/shairport-sync.conf}"
 MODEL_ENV="$CONFIG_DIR/model.env"
+export SPS_DEVICE_ID_FILE="${SPS_DEVICE_ID_FILE:-$CONFIG_DIR/airplay-device-id}"
 AVAHI_MODE="${AVAHI_MODE:-auto}"
 ENABLE_NQPTP="${ENABLE_NQPTP:-1}"
 RUNTIME_DIR=/run/shairport-sync

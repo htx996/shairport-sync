@@ -1,4 +1,4 @@
-"""Keep the panel's AirPlay 2 model and independent RAOP model across upstream layouts."""
+"""Apply the container model and receiver identity customizations to upstream."""
 
 from pathlib import Path
 import sys
@@ -26,6 +26,19 @@ replace(
     '\n  config.model = strdup("ShairportSync");',
     '\n  const char *sps_model = getenv("SPS_MODEL");\n'
     '  config.model = strdup((sps_model && *sps_model) ? sps_model : "ShairportSync");',
+    1,
+)
+
+replace(
+    root / "shairport.c",
+    '#include "common.h"\n',
+    '#include "common.h"\n#include "nas-device-id.h"\n',
+    1,
+)
+replace(
+    root / "shairport.c",
+    'get_device_id((uint8_t *)&config.hw_addr, 6);',
+    'sps_set_device_id((uint8_t *)&config.hw_addr);',
     1,
 )
 
