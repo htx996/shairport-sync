@@ -60,6 +60,10 @@ jobs:
               if not re.fullmatch(r"[0-9a-f]{40}", revision):
                   raise SystemExit(f"Invalid commit for {key}")
               print(f"{output}={revision}")
+          version = versions[target]["version"]
+          if not re.fullmatch(r"[0-9A-Za-z._+-]+", version):
+              raise SystemExit(f"Invalid version for {target}")
+          print(f"version={version}")
           print(f"mrp={int(experimental)}")
           PY
 
@@ -83,14 +87,18 @@ jobs:
           file: webui/Dockerfile
           platforms: linux/amd64
           load: true
-          tags: airplay-panel-ci:stable
+          tags: airplay-panel-ci:${{ matrix.channel }}
+          build-args: |
+            SHAIRPORT_SYNC_VERSION=${{ steps.upstream.outputs.version }}
 
       - name: Test built images
-        run: bash build/smoke-test.sh "airplay-ci:$CHANNEL" airplay-panel-ci:stable
+        env:
+          UPSTREAM_VERSION: ${{ steps.upstream.outputs.version }}
+        run: bash build/smoke-test.sh "airplay-ci:$CHANNEL" "airplay-panel-ci:$CHANNEL" "$UPSTREAM_VERSION"
 
       - name: Export test images
         if: github.event_name == 'pull_request'
-        run: docker save "airplay-ci:$CHANNEL" airplay-panel-ci:stable | gzip -1 > "$CHANNEL-images.tar.gz"
+        run: docker save "airplay-ci:$CHANNEL" "airplay-panel-ci:$CHANNEL" | gzip -1 > "$CHANNEL-images.tar.gz"
 
       - name: Upload test images for NAS verification
         if: github.event_name == 'pull_request'

@@ -15,6 +15,9 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
       tzdata \
     && rm -rf /var/lib/apt/lists/*
 
+ARG SHAIRPORT_SYNC_VERSION
+ENV SHAIRPORT_SYNC_VERSION=${SHAIRPORT_SYNC_VERSION}
+
 WORKDIR /app
 COPY webui/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt

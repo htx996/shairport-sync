@@ -359,7 +359,7 @@ docker logs --tail=80 airplay | grep 'avahi mode'
 
 已有单实例继续使用原 Compose、`./config` 和 `./data`。容器默认复用检测到的宿主 D-Bus，并等 Avahi 真正响应后再启动。宿主已运行 Avahi 的飞牛设备可显式设 `AVAHI_MODE=host`。只有在宿主没有 Avahi 的部署中使用 `AVAHI_MODE=container`，并移除 Compose 中的两条宿主 D-Bus/Avahi 挂载。mDNS 仍使用 UDP 5353。
 
-接收器首次启动会把当前网卡用于设备识别的地址保存到 `config/airplay-device-id`，后续启动复用。该文件应和配置一起备份。已经在家庭 App 注册的设备应在原网络模式下首次启动新版，或者先将上次使用的 6 段冒号分隔网卡地址写入该文件。上游配置中显式设置的 `general.airplay_device_id` 仍拥有优先权。
+接收器首次启动会把当前网卡用于设备识别的地址保存到 `config/airplay-device-id`，后续启动复用。该文件应和配置一起备份。已经在家庭 App 注册的设备应在原网络模式下首次启动新版，原实例没有配置 ID 偏移时，也可以先往该文件写入原来的 6 段冒号分隔设备 ID。上游配置中显式设置的 `general.airplay_device_id` 仍拥有优先权。
 
 多实例共用一套 Avahi 和 NQPTP。每台 NAS 只允许一个 NQPTP 占用 UDP 319/320。若由宿主或独立容器运行 NQPTP，AirPlay 容器设 `ENABLE_NQPTP=0`，共享 `ipc: host` 或相同 IPC 命名空间，并确保两端支持 smi11。给每个接收器独立的名称、端口或 IP、配置目录和声卡输出。多实例升级前先记录当前 `deviceid`，已有自定义端口或绑定 IP 的实例尤其需要比对。5.6.3 会为显式配置端口或地址的实例按名称派生 ID，旧实例可以通过 `general.airplay_device_id` 固定原来的 48 位 ID（例如按格式 `0xAABBCCDDEEFFL`）。不要在两个同时上线的实例复用同一个 ID。
 

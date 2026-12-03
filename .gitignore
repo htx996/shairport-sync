@@ -6,3 +6,7 @@ __pycache__/
 *.pyc
 *.pyo
 .DS_Store
+
+# Per-receiver AirPlay identity
+/config/airplay-device-id
+/config/airplay-device-id.*

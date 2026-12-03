@@ -3,6 +3,7 @@ set -euo pipefail
 
 receiver_image=$1
 panel_image=$2
+expected_version=$3
 receiver=sps-ci-receiver
 second=sps-ci-second
 panel=sps-ci-panel
@@ -14,6 +15,8 @@ cleanup() {
     docker logs "$receiver" >&2 || true
     docker logs "$second" >&2 || true
     docker logs "$panel" >&2 || true
+    docker exec -e DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/shairport-sync/system-bus "$receiver" \
+      timeout 4 avahi-browse -prt _airplay._tcp >&2 || true
   fi
   docker rm -f "$panel" "$second" "$receiver" >/dev/null 2>&1 || true
   rm -rf "$test_dir"
@@ -45,9 +48,14 @@ cp data/settings.json "$test_dir/data/"
 docker run -d --name "$receiver" --ipc=shareable \
   -v "$test_dir/config:/config" -v "$test_dir/media:/run/shairport-sync" "$receiver_image"
 
+read_airplay_records() {
+  docker exec -e DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/shairport-sync/system-bus "$receiver" \
+    timeout 4 avahi-browse -prt _airplay._tcp
+}
+
 read_airplay_record() {
   local records
-  records=$(docker exec -e DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/shairport-sync/system-bus "$receiver" timeout 4 avahi-browse -prt _airplay._tcp 2>/dev/null) || return 1
+  records=$(read_airplay_records 2>/dev/null) || return 1
   grep -m 1 -E '^=;.*model=AirPort10,115' <<< "$records"
 }
 
@@ -92,14 +100,18 @@ mkdir "$test_dir/second-config"
 sed 's/name = "AirPlay";/name = "AirPlay CI Second"; port = 7001;/' \
   config/shairport-sync.conf > "$test_dir/second-config/shairport-sync.conf"
 cp config/model.env "$test_dir/second-config/"
+printf '\ndiagnostics = { log_verbosity = 2; };\n' >> "$test_dir/second-config/shairport-sync.conf"
 docker run -d --name "$second" --network "container:$receiver" --ipc "container:$receiver" \
   -v "$test_dir/second-config:/config" -v "$test_dir/media:/run/dbus:ro" \
   -e AVAHI_MODE=host -e DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system-bus \
   -e ENABLE_NQPTP=0 "$receiver_image"
 check_second_room() {
-  docker exec -e DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/shairport-sync/system-bus "$receiver" \
-    timeout 4 avahi-browse -prt _airplay._tcp | grep -m 1 -E '^=;.*;7001;.*model=AirPort10,115'
+  local records
+  records=$(read_airplay_records) || return 1
+  awk -F';' '$1 == "=" && $9 == 7001 && $0 ~ /model=AirPort10,115/ { print; found=1; exit }
+            END { if (!found) exit 1 }' <<< "$records"
 }
+retry docker exec "$second" bash -c 'exec 3<>/dev/tcp/127.0.0.1/7001'
 second_record=$(retry check_second_room)
 test "$identity" != "$(airplay_identity <<< "$second_record")"
 docker rm -f "$second" >/dev/null
@@ -110,16 +122,17 @@ test "$(timeout 15 docker wait "$receiver")" = 1
 
 echo "Check WebUI starts and reads the existing settings"
 docker run -d --name "$panel" --network none \
-  -e PANEL_HOST=127.0.0.1 -e PANEL_PASSWORD=ci-panel-pass \
+  -e PANEL_HOST=127.0.0.1 -e PANEL_PASSWORD=ci-panel-pass -e EXPECTED_VERSION="$expected_version" \
   -v "$test_dir/config:/config" -v "$test_dir/data:/data" "$panel_image"
 retry docker exec "$panel" python -c '
 import base64
 import json
+import os
 from urllib.request import Request, urlopen
 headers = {"Authorization": "Basic " + base64.b64encode(b"admin:ci-panel-pass").decode()}
 with urlopen(Request("http://127.0.0.1:8099/api/state", headers=headers), timeout=2) as response:
     state = json.load(response)
 assert state["settings"]["model"] == "AirPort10,115"
 assert state["settings"]["audio_device"] == "default"
-assert state["version"]
+assert state["version"] == os.environ["EXPECTED_VERSION"]
 '
