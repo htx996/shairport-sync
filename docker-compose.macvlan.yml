@@ -1,0 +1,92 @@
+# Shairport Sync + WebUI（Macvlan 部署模板，linux/amd64）
+#
+# 部署前直接修改下方四项 Macvlan 示例值，无需创建 .env。
+# parent 填 NAS 连接局域网的网卡名，subnet 填局域网网段（CIDR），
+# gateway 填局域网网关，ipv4_address 填网段内为接收器保留的空闲地址。
+# 请在路由器上为接收器保留该地址，避免 DHCP 将它分给其他设备。
+# 校验：docker compose -f docker-compose.macvlan.yml config -q
+# 启动：docker compose -f docker-compose.macvlan.yml up -d
+
+services:
+  shairport-sync:
+    image: hanfu1997/airplay:latest
+    pull_policy: always
+    container_name: airplay
+    platform: linux/amd64
+    restart: unless-stopped
+
+    # 接收器拥有独立的局域网地址，便于与宿主机上的 AirPlay 接收器共存。
+    networks:
+      airplay_lan:
+        ipv4_address: "192.0.2.10" # 示例，改为接收器的空闲局域网 IP
+
+    cap_add:
+      - SYS_NICE
+
+    # 将 Linux ALSA 声卡设备传入容器。
+    device_cgroup_rules:
+      - "c 116:* rwm"
+    volumes:
+      - /dev/snd:/dev/snd
+      - ./config:/config
+
+    environment:
+      TZ: Asia/Shanghai
+      # 在接收器自己的网络中运行 Avahi 和 AirPlay 2 时钟服务。
+      AVAHI_MODE: container
+      ENABLE_NQPTP: "1"
+
+    logging:
+      options:
+        max-size: "200k"
+        max-file: "5"
+
+  webui:
+    image: hanfu1997/airplay-panel:latest
+    pull_policy: always
+    container_name: airplay-panel
+    platform: linux/amd64
+    # 面板镜像内置 8099。更改访问端口时，只修改左侧的宿主机端口。
+    # 飞牛 Docker 快捷访问使用这里的端口映射。
+    ports:
+      - "18090:8099"
+    restart: unless-stopped
+
+    device_cgroup_rules:
+      - "c 116:* rwm"
+    volumes:
+      - /dev/snd:/dev/snd
+      - ./config:/config
+      - ./data:/data
+      # 面板通过 Docker 套接字读取接收器日志和执行重启。
+      - /var/run/docker.sock:/var/run/docker.sock
+
+    environment:
+      TZ: Asia/Shanghai
+      SHAIRPORT_CONTAINER: airplay
+      PANEL_HOST: 0.0.0.0
+      # 如需启用面板密码，取消注释并填入自己的设置。
+      # PANEL_USER: admin
+      # PANEL_PASSWORD: "请替换为你自己的密码"
+
+    depends_on:
+      - shairport-sync
+
+    logging:
+      options:
+        max-size: "200k"
+        max-file: "5"
+
+networks:
+  airplay_lan:
+    driver: macvlan
+    driver_opts:
+      parent: eth0 # 示例，此处改为 NAS 连接局域网的网卡名
+      # 网页：飞牛「系统设置 → 网络设置」，查看显示 NAS 局域网 IP 的网口名称。
+      # SSH：运行 ip -4 route show default，查看局域网网关所在行 dev 后的接口名。
+      # 如果接口名以 -ovs 结尾，填写时保留后缀。
+      macvlan_mode: bridge
+    ipam:
+      config:
+        - subnet: "192.0.2.0/24" # 示例，改为局域网网段
+          gateway: "192.0.2.1" # 示例，改为局域网网关
