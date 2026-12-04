@@ -1,0 +1,93 @@
+# Shairport Sync + WebUI（Macvlan 部署模板，linux/amd64）
+#
+# 在此文件所在目录创建 .env，填写实际网络参数：
+# AIRPLAY_LAN_PARENT=<连接局域网的宿主机网卡>
+# AIRPLAY_LAN_SUBNET=<局域网网段，使用 CIDR 格式>
+# AIRPLAY_LAN_GATEWAY=<局域网网关>
+# AIRPLAY_LAN_IPV4=<分配给接收器的空闲局域网 IPv4 地址>
+#
+# 为接收器保留固定地址，避免 DHCP 将同一地址分给其他设备。
+# 使用 NAS 的 Compose 编辑器时，也可在部署副本中直接填入上述参数。
+# 校验：docker compose -f docker-compose.macvlan.yml config -q
+# 启动：docker compose -f docker-compose.macvlan.yml up -d
+
+services:
+  shairport-sync:
+    image: hanfu1997/airplay:latest
+    pull_policy: always
+    container_name: airplay
+    platform: linux/amd64
+    restart: unless-stopped
+
+    # 接收器拥有独立的局域网地址，便于与宿主机上的 AirPlay 接收器共存。
+    networks:
+      airplay_lan:
+        ipv4_address: "${AIRPLAY_LAN_IPV4:?请设置接收器的局域网 IPv4 地址}"
+
+    cap_add:
+      - SYS_NICE
+
+    # 将 Linux ALSA 声卡设备传入容器。
+    device_cgroup_rules:
+      - "c 116:* rwm"
+    volumes:
+      - /dev/snd:/dev/snd
+      - ./config:/config
+
+    environment:
+      TZ: "${AIRPLAY_TZ:-UTC}"
+      # 在接收器自己的网络中运行 Avahi 和 AirPlay 2 时钟服务。
+      AVAHI_MODE: container
+      ENABLE_NQPTP: "1"
+
+    logging:
+      options:
+        max-size: "200k"
+        max-file: "5"
+
+  webui:
+    image: hanfu1997/airplay-panel:latest
+    pull_policy: always
+    container_name: airplay-panel
+    platform: linux/amd64
+    restart: unless-stopped
+
+    # 面板镜像内置 8099。要更换宿主机端口，只需设置 AIRPLAY_PANEL_PORT。
+    # 使用 NAS 地址访问面板，飞牛 Docker 快捷访问默认显示 18090:8099。
+    ports:
+      - "${AIRPLAY_PANEL_PORT:-18090}:8099"
+
+    device_cgroup_rules:
+      - "c 116:* rwm"
+    volumes:
+      - /dev/snd:/dev/snd
+      - ./config:/config
+      - ./data:/data
+      # 面板通过 Docker 套接字读取接收器日志和执行重启。
+      - /var/run/docker.sock:/var/run/docker.sock
+
+    environment:
+      TZ: "${AIRPLAY_TZ:-UTC}"
+      SHAIRPORT_CONTAINER: airplay
+      # 如需启用面板密码，取消注释并填入自己的设置。
+      # PANEL_USER: admin
+      # PANEL_PASSWORD: "<自定义密码>"
+
+    depends_on:
+      - shairport-sync
+
+    logging:
+      options:
+        max-size: "200k"
+        max-file: "5"
+
+networks:
+  airplay_lan:
+    driver: macvlan
+    driver_opts:
+      parent: "${AIRPLAY_LAN_PARENT:?请设置 Macvlan 的宿主机网卡}"
+      macvlan_mode: bridge
+    ipam:
+      config:
+        - subnet: "${AIRPLAY_LAN_SUBNET:?请设置局域网网段}"
+          gateway: "${AIRPLAY_LAN_GATEWAY:?请设置局域网网关}"
