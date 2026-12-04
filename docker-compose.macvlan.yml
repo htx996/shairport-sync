@@ -35,7 +35,7 @@ services:
       - ./config:/config
 
     environment:
-      TZ: "${AIRPLAY_TZ:-UTC}"
+      TZ: Asia/Shanghai
       # 在接收器自己的网络中运行 Avahi 和 AirPlay 2 时钟服务。
       AVAHI_MODE: container
       ENABLE_NQPTP: "1"
@@ -50,12 +50,11 @@ services:
     pull_policy: always
     container_name: airplay-panel
     platform: linux/amd64
-    restart: unless-stopped
-
-    # 面板镜像内置 8099。要更换宿主机端口，只需设置 AIRPLAY_PANEL_PORT。
-    # 使用 NAS 地址访问面板，飞牛 Docker 快捷访问默认显示 18090:8099。
+    # 面板镜像内置 8099。更改访问端口时，只修改左侧的宿主机端口。
+    # 飞牛 Docker 快捷访问使用这里的端口映射。
     ports:
-      - "${AIRPLAY_PANEL_PORT:-18090}:8099"
+      - "18090:8099"
+    restart: unless-stopped
 
     device_cgroup_rules:
       - "c 116:* rwm"
@@ -67,11 +66,12 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
 
     environment:
-      TZ: "${AIRPLAY_TZ:-UTC}"
+      TZ: Asia/Shanghai
       SHAIRPORT_CONTAINER: airplay
+      PANEL_HOST: 0.0.0.0
       # 如需启用面板密码，取消注释并填入自己的设置。
       # PANEL_USER: admin
-      # PANEL_PASSWORD: "<自定义密码>"
+      # PANEL_PASSWORD: "请替换为你自己的密码"
 
     depends_on:
       - shairport-sync
