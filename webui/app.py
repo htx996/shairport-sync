@@ -622,11 +622,19 @@ def docker_container_image_refs(container: Any) -> list[str]:
     return list(dict.fromkeys(refs))
 
 
+def normalize_docker_image_ref(ref: str) -> str:
+    ref = ref.lower()
+    registry, sep, rest = ref.partition("/")
+    if sep and registry in {"docker.io", "index.docker.io", "registry-1.docker.io"}:
+        ref = rest
+    return ref.removeprefix("library/")
+
+
 def shairport_container_score(container: Any) -> int:
     name = docker_container_name(container).lower()
     labels = docker_container_labels(container)
     service = labels.get("com.docker.compose.service", "").lower()
-    image_refs = [ref.lower() for ref in docker_container_image_refs(container)]
+    image_refs = [normalize_docker_image_ref(ref) for ref in docker_container_image_refs(container)]
     if service == "webui" or "webui" in name:
         return -1
     if any("airplay-panel" in ref or "webui" in ref for ref in image_refs):
@@ -635,7 +643,9 @@ def shairport_container_score(container: Any) -> int:
     score = 0
     if service == "shairport-sync":
         score += 100
-    if any(hint in ref for hint in AIRPLAY_IMAGE_HINTS for ref in image_refs):
+    image_hints = [normalize_docker_image_ref(hint) for hint in AIRPLAY_IMAGE_HINTS]
+    if any(ref == hint or ref.startswith((f"{hint}:", f"{hint}@"))
+           for hint in image_hints for ref in image_refs):
         score += 80
     if name == CONTAINER_NAME.lower() or name.endswith(f"-{CONTAINER_NAME.lower()}-1"):
         score += 50

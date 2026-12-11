@@ -137,10 +137,10 @@ docker exec "$receiver" dbus-send --bus=unix:path=/run/shairport-sync/media-bus 
   org.freedesktop.DBus.Properties.Get string:org.mpris.MediaPlayer2.Player string:PlaybackStatus
 
 receiver_healthy() {
-  [[ "$(docker inspect --format '{{.State.Health.Status}}' "$receiver")" == healthy ]]
+  [[ "$(docker inspect --format '{{.State.Health.Status}}' "$1")" == healthy ]]
 }
 echo "Check Docker receiver health"
-retry receiver_healthy
+retry receiver_healthy "$receiver"
 
 echo "Check the receiver identity after Docker restart"
 docker restart "$receiver" >/dev/null
@@ -170,6 +170,7 @@ check_second_room() {
 retry docker exec "$second" bash -c 'exec 3<>/dev/tcp/127.0.0.1/7001'
 second_record=$(retry check_second_room)
 test "$identity" != "$(airplay_identity <<< "$second_record")"
+retry receiver_healthy "$second"
 docker rm -f "$second" >/dev/null
 
 echo "Check the container exits when NQPTP fails"
