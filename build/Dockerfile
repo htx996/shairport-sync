@@ -7,6 +7,7 @@ ARG SHAIRPORT_SYNC_REF=master
 ARG NQPTP_REF=main
 ARG RAOP_AM_MODEL=""
 ARG ENABLE_MRP_RELAY=0
+ARG APPLE_HOME_PSI_UPPERCASE=0
 
 RUN set -eux; \
     if [ "$TARGETARCH" != "amd64" ]; then \
@@ -57,6 +58,7 @@ RUN set -eux; \
 
 COPY build/patch-model.py build/nas-device-id.h /src/
 COPY build/patches/20ccd642-dacp-http-bounds.patch /src/
+COPY build/patches/601ec0d-apple-home-psi.patch /src/
 
 RUN set -eux; \
     git clone https://github.com/mikebrady/shairport-sync.git; \
@@ -65,6 +67,9 @@ RUN set -eux; \
     if [ "$(git rev-parse HEAD)" = "7ce90d89529dd760488f20592a7cbff626672f6c" ]; then \
       git apply --check /src/20ccd642-dacp-http-bounds.patch; \
       git apply /src/20ccd642-dacp-http-bounds.patch; \
+    fi; \
+    if [ "$APPLE_HOME_PSI_UPPERCASE" = 1 ]; then \
+      git apply /src/601ec0d-apple-home-psi.patch; \
     fi; \
     cp /src/nas-device-id.h .; \
     python3 /src/patch-model.py . "$RAOP_AM_MODEL"; \

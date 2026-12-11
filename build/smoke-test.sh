@@ -4,6 +4,7 @@ set -euo pipefail
 receiver_image=$1
 panel_image=$2
 expected_version=$3
+expect_home_psi=${4:-0}
 receiver=sps-ci-receiver
 second=sps-ci-second
 panel=sps-ci-panel
@@ -41,6 +42,9 @@ grep -Fq "$smi" <<< "$nqptp_version"
 for feature in AirPlay2 Avahi ALSA soxr convolution metadata dbus mpris; do
   grep -Fqi "$feature" <<< "$sps_version"
 done
+if [[ "$expect_home_psi" == 1 ]]; then
+  grep -q -- '-mrp-' <<< "$sps_version"
+fi
 
 mkdir "$test_dir/config" "$test_dir/data" "$test_dir/media"
 cp config/{shairport-sync.conf,model.env} "$test_dir/config/"
@@ -60,15 +64,19 @@ read_airplay_record() {
 }
 
 airplay_identity() {
-  grep -oE '(deviceid|pi|pk)=[A-Fa-f0-9:-]+' | sort
+  grep -oE '(deviceid|pi|pk|psi)=[A-Fa-f0-9:-]+' | sort
 }
 
 echo "Check AirPlay 2 and RAOP advertisements"
 record=$(retry read_airplay_record)
 identity=$(airplay_identity <<< "$record")
-for field in deviceid pi pk; do
+for field in deviceid pi pk psi; do
   grep -q "^$field=" <<< "$identity"
 done
+if [[ "$expect_home_psi" == 1 ]]; then
+  echo "Check uppercase psi in the AirPlay 2 Bonjour TXT record"
+  grep -Eq '^psi=[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$' <<< "$identity"
+fi
 raop=$(docker exec -e DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/shairport-sync/system-bus "$receiver" timeout 4 avahi-browse -prt _raop._tcp)
 grep -Eq '^=;.*am=ShairportSync' <<< "$raop"
 
