@@ -89,8 +89,8 @@ RUN set -eux; \
       --with-mpris-interface "$@"; \
     make -j"$(nproc)"; \
     if [ "$APPLE_HOME_CONTROL_EXPERIMENT" = 1 ]; then \
-      cc -DCONFIG_GCRYPT -DCONFIG_OPENSSL -pthread -I. /src/test-homekit-identity.c \
-        lib_pair_ap.a $(pkg-config --cflags --libs libgcrypt libsodium openssl libplist-2.0) \
+      cc -DCONFIG_GCRYPT -pthread -I. /src/test-homekit-identity.c \
+        lib_pair_ap.a $(pkg-config --cflags --libs libgcrypt libsodium libplist-2.0) \
         -o /tmp/test-homekit-identity; \
       /tmp/test-homekit-identity; \
     fi; \
