@@ -100,7 +100,7 @@ if [[ -n "${LEGACY_RECEIVER:-}" ]]; then
   run_receiver "$LEGACY_RECEIVER"
   baseline_record=$(retry read_airplay_record)
   baseline_identity=$(airplay_identity <<< "$baseline_record")
-  cp "$test_dir/config/airplay-device-id" "$test_dir/airplay-device-id-before"
+  docker exec "$receiver" cat /config/airplay-device-id > "$test_dir/airplay-device-id-before"
   docker rm -f "$receiver" >/dev/null
 fi
 
@@ -117,7 +117,7 @@ check_info_psi "$identity"
 if [[ -n "${LEGACY_RECEIVER:-}" ]]; then
   echo "Compare deviceid, pi, pk and the psi UUID across the upgrade"
   test "$baseline_identity" = "$(legacy_psi_identity <<< "$identity")"
-  cmp "$test_dir/airplay-device-id-before" "$test_dir/config/airplay-device-id"
+  docker exec "$receiver" cat /config/airplay-device-id | cmp "$test_dir/airplay-device-id-before" -
 fi
 raop=$(docker exec -e DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/shairport-sync/system-bus "$receiver" timeout 4 avahi-browse -prt _raop._tcp)
 grep -Eq '^=;.*am=ShairportSync' <<< "$raop"
