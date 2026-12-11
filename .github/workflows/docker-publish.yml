@@ -15,6 +15,10 @@ on:
         description: Publish the tested HomeKit receiver with a versioned tag
         type: boolean
         default: false
+      promote_homekit_latest:
+        description: Promote the tested homekit-5f9cdc3f image to airplay:latest
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -22,6 +26,7 @@ permissions:
 jobs:
   test:
     name: WebUI and compose tests
+    if: github.event_name != 'workflow_dispatch' || !inputs.promote_homekit_latest
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -153,3 +158,39 @@ jobs:
             docker push "$namespace/airplay:$tag"
             docker push "$namespace/airplay-panel:$tag"
           done
+
+  promote-homekit:
+    name: Promote the verified HomeKit receiver
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.promote_homekit_latest &&
+      github.ref == 'refs/heads/release/homekit-9d60a552'
+    runs-on: ubuntu-latest
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+      RECEIVER: docker.io/hanfu1997/airplay
+      CANDIDATE: sha256:9b4147431ee8c07e96b088c583520ab12446548d27332c684056386a27d8cd3e
+      PREVIOUS: sha256:3c8596ad49f0e4a99b99b2937b2afd46b882b40c44d05b314679d764ddc8a39e
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - name: Verify and retag the existing manifest
+        run: |
+          set -euo pipefail
+          : "${DOCKERHUB_USERNAME:?Missing Docker Hub username}"
+          : "${DOCKERHUB_TOKEN:?Missing Docker Hub token}"
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+          digest() {
+            docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$1"
+          }
+          test "$(digest "$RECEIVER:homekit-5f9cdc3f")" = "$CANDIDATE"
+          test "$(digest "$RECEIVER:home-psi-a9309fd")" = "$PREVIOUS"
+          current=$(digest "$RECEIVER:latest")
+          if [[ "$current" != "$CANDIDATE" ]]; then
+            if [[ "$current" != "$PREVIOUS" ]]; then
+              printf '::error::Unexpected latest digest %s\n' "$current"
+              exit 1
+            fi
+            docker buildx imagetools create --prefer-index=false --tag "$RECEIVER:latest" "$RECEIVER@$CANDIDATE"
+          fi
+          test "$(digest "$RECEIVER:latest")" = "$CANDIDATE"
+          printf 'Verified `%s:latest` at `%s`\n' "$RECEIVER" "$CANDIDATE" >> "$GITHUB_STEP_SUMMARY"
