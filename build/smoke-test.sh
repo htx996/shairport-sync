@@ -73,11 +73,11 @@ legacy_psi_identity() {
   awk '/^psi=/ { $0 = tolower($0) } { print }'
 }
 
-check_info_psi() {
+check_airplay_info() {
   local endpoint psi
   endpoint=$(docker port "$receiver" 7000/tcp)
   psi=$(sed -n 's/^psi=//p' <<< "$1")
-  python3 - "${endpoint##*:}" "$psi" <<'PY'
+  python3 - "${endpoint##*:}" "$psi" "$2" <<'PY'
 from plistlib import loads
 from socket import create_connection
 import sys
@@ -92,7 +92,9 @@ with create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5) as connection
             name, value = line.split(b":", 1)
             headers[name.lower()] = value.strip()
         body = response.read(int(headers[b"content-length"]))
-        assert loads(body)["psi"] == sys.argv[2]
+        info = loads(body)
+        assert info["psi"] == sys.argv[2]
+        assert bool(info["statusFlags"] & (1 << 10)) == (sys.argv[3] == "1"), info["statusFlags"]
 PY
 }
 
@@ -114,7 +116,7 @@ for field in deviceid pi pk psi; do
 done
 grep -Eq '^psi=[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$' <<< "$identity"
 echo "Compare the AirPlay 2 Bonjour psi to RTSP /info"
-check_info_psi "$identity"
+check_airplay_info "$identity" 0
 if [[ -n "${LEGACY_RECEIVER:-}" ]]; then
   echo "Compare deviceid, pi, pk and the psi UUID across the upgrade"
   test "$baseline_identity" = "$(legacy_psi_identity <<< "$identity")"
@@ -184,7 +186,18 @@ run_receiver -e SPS_LEGACY_PSI=1 "$receiver_image"
 legacy_record=$(retry read_airplay_record)
 legacy_identity=$(airplay_identity <<< "$legacy_record")
 test "$legacy_identity" = "$(legacy_psi_identity <<< "$identity")"
-check_info_psi "$legacy_identity"
+check_airplay_info "$legacy_identity" 0
+
+if [[ "${CHECK_HOME_CONTROL_EXPERIMENT:-0}" == 1 ]]; then
+  echo "Check opt-in HomeKit access flag and unchanged Bonjour identity"
+  docker rm -f "$receiver" >/dev/null
+  run_receiver -e SPS_EXPERIMENTAL_HOME_CONTROL=1 "$receiver_image"
+  homekit_record=$(retry read_airplay_record)
+  test "$(airplay_identity <<< "$homekit_record")" = "$identity"
+  homekit_flags=$(grep -oE 'flags=0x[0-9A-Fa-f]+' <<< "$homekit_record")
+  (( ${homekit_flags#flags=} & (1 << 10) ))
+  check_airplay_info "$identity" 1
+fi
 
 echo "Check WebUI starts and reads the existing settings"
 docker run -d --name "$panel" --network none \

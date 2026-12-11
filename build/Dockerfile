@@ -8,6 +8,7 @@ ARG NQPTP_REF=main
 ARG RAOP_AM_MODEL=""
 ARG ENABLE_MRP_RELAY=0
 ARG APPLE_HOME_PSI_UPPERCASE=0
+ARG APPLE_HOME_CONTROL_EXPERIMENT=0
 
 RUN set -eux; \
     if [ "$TARGETARCH" != "amd64" ]; then \
@@ -58,6 +59,7 @@ RUN set -eux; \
 
 COPY build/patch-model.py build/nas-device-id.h /src/
 COPY build/patches/601ec0d-apple-home-psi.patch /src/
+COPY build/patches/2181-homekit-control.patch build/test-homekit-identity.c /src/
 
 RUN set -eux; \
     git clone https://github.com/mikebrady/shairport-sync.git; \
@@ -65,6 +67,9 @@ RUN set -eux; \
     git checkout "$SHAIRPORT_SYNC_REF"; \
     if [ "$APPLE_HOME_PSI_UPPERCASE" = 1 ]; then \
       git apply /src/601ec0d-apple-home-psi.patch; \
+    fi; \
+    if [ "$APPLE_HOME_CONTROL_EXPERIMENT" = 1 ]; then \
+      git apply /src/2181-homekit-control.patch; \
     fi; \
     cp /src/nas-device-id.h .; \
     python3 /src/patch-model.py . "$RAOP_AM_MODEL"; \
@@ -83,6 +88,12 @@ RUN set -eux; \
       --with-dbus-interface \
       --with-mpris-interface "$@"; \
     make -j"$(nproc)"; \
+    if [ "$APPLE_HOME_CONTROL_EXPERIMENT" = 1 ]; then \
+      cc -DCONFIG_GCRYPT -DCONFIG_OPENSSL -pthread -I. /src/test-homekit-identity.c \
+        lib_pair_ap.a $(pkg-config --cflags --libs libgcrypt libsodium openssl libplist-2.0) \
+        -o /tmp/test-homekit-identity; \
+      /tmp/test-homekit-identity; \
+    fi; \
     make DESTDIR=/opt/root install
 
 FROM debian:bookworm-slim AS runtime

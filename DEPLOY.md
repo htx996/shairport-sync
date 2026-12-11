@@ -373,6 +373,12 @@ docker logs --tail=80 airplay | grep 'avahi mode'
 4. 先从设备 A 推送音乐，检查设备 B 的控制中心，再到 Apple 家庭 App 的扬声器详情检查歌名、封面、换曲、播放／暂停和音量，最后验证 Siri。稳定和实验镜像都启用 MRP Relay 并使用大写 `psi`。家庭 App 和 Siri 仍需真机验证。 [上游大写 `psi` 测试报告](https://github.com/mikebrady/shairport-sync/discussions/2181#discussioncomment-20303263)
 5. 如果原有家庭条目或 Siri 识别出现回归，接收器可通过 `SPS_LEGACY_PSI=1` 恢复小写 `psi`。环境变量变更后需要重建该接收器容器，并沿用原网络和挂载。其他回归可在原配置挂载上恢复步骤 1 记录的镜像版本。
 
+#### 试验 `pi` 配对标识和 HomeKit 状态位
+
+`nas-experimental` 接收器包含 #2181 后续实验。给独立测试接收器设置 `SPS_EXPERIMENTAL_HOME_CONTROL=1`，启动时会公布 HomeKit 状态 bit 10，`pair-setup` 和 `pair-verify` 会使用 `pi` 作为协议标识。签名密钥和 Bonjour `pk` 沿用原设备 ID 派生方式。实验开关默认关闭，稳定通道保持原行为。
+
+使用独立配置目录和新的设备身份测试，避免改动原有家庭条目。验证时由家庭中枢 HomePod 发起播放，查看家庭 App 是否出现封面和控件，并检查播放／暂停与音量。切换已有接收器的协议标识仍可能需要重新添加家庭条目。 [维护者实验反馈](https://github.com/mikebrady/shairport-sync/discussions/2181#discussioncomment-20314530)
+
 ### Metadata、D-Bus 与 MPRIS
 
 稳定和实验镜像都编译 Metadata FIFO、原生 D-Bus 和 MPRIS 支持；本地媒体接口默认留在接收器的私有会话总线上，Avahi 继续使用系统总线。这两套接口的播放控制取决于当前 AirPlay 源类型和上游实现。已有手工使用 `general.dbus_service_bus` 或 `general.mpris_service_bus` 的配置仍可显式选择总线；使用宿主系统总线时，需要宿主安装相应策略。

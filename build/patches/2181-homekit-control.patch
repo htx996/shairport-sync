@@ -1,0 +1,106 @@
+Subject: Allow opt-in HomeKit pairing identity and status advertisement
+Discussion: https://github.com/mikebrady/shairport-sync/discussions/2181#discussioncomment-20314530
+
+diff --git a/common.h b/common.h
+index f450317..cf369ab 100644
+--- a/common.h
++++ b/common.h
+@@ -402,4 +402,5 @@ typedef struct {
+   char *pk_string;
+   char *nqptp_shared_memory_interface_name; // client name for nqptp service
++  int experimental_home_control;          // opt-in HomeKit identity and status advertisement
+   int enable_HK_Access_Control;             // true if the device is part of an Apple Home
+   unsigned int volumeControlType; // may be associated with different volume control arrangements
+diff --git a/pair_ap/pair.c b/pair_ap/pair.c
+index 80a4895..ecdad76 100644
+--- a/pair_ap/pair.c
++++ b/pair_ap/pair.c
+@@ -332,4 +332,15 @@ pair_setup_new(enum pair_type type, const char *pin, pair_cb add_cb, void *cb_ar
+ }
+
++int
++pair_setup_set_server_identifier(struct pair_setup_context *sctx, const char *identifier)
++{
++  if (!sctx || sctx->type != &pair_server_homekit || !identifier ||
++      !*identifier || strlen(identifier) >= sizeof(sctx->sctx.server.device_id))
++    return -1;
++
++  strcpy(sctx->sctx.server.device_id, identifier);
++  return 0;
++}
++
+ void
+ pair_setup_free(struct pair_setup_context *sctx)
+@@ -540,4 +551,15 @@ pair_verify_new(enum pair_type type, const char *client_setup_keys, pair_cb get_
+ }
+
++int
++pair_verify_set_server_identifier(struct pair_verify_context *vctx, const char *identifier)
++{
++  if (!vctx || vctx->type != &pair_server_homekit || !identifier ||
++      !*identifier || strlen(identifier) >= sizeof(vctx->vctx.server.device_id))
++    return -1;
++
++  strcpy(vctx->vctx.server.device_id, identifier);
++  return 0;
++}
++
+ void
+ pair_verify_free(struct pair_verify_context *vctx)
+diff --git a/pair_ap/pair.h b/pair_ap/pair.h
+index c78d272..ec1c284 100644
+--- a/pair_ap/pair.h
++++ b/pair_ap/pair.h
+@@ -99,4 +99,7 @@ typedef void (*pair_list_cb)(pair_cb list_cb, void *list_cb_arg, void *cb_arg);
+ struct pair_setup_context *
+ pair_setup_new(enum pair_type type, const char *pin, pair_cb add_cb, void *cb_arg, const char *device_id);
++/* Set the HomeKit server's wire identifier before processing messages, keeping its signing key. */
++int
++pair_setup_set_server_identifier(struct pair_setup_context *sctx, const char *identifier);
+ void
+ pair_setup_free(struct pair_setup_context *sctx);
+@@ -162,4 +165,7 @@ pair_setup_response3(struct pair_setup_context *sctx, const uint8_t *in, size_t
+ struct pair_verify_context *
+ pair_verify_new(enum pair_type type, const char *client_setup_keys, pair_cb get_cb, void *cb_arg, const char *device_id);
++/* Match the HomeKit identifier used by pair-setup without deriving a new signing key. */
++int
++pair_verify_set_server_identifier(struct pair_verify_context *vctx, const char *identifier);
+ void
+ pair_verify_free(struct pair_verify_context *vctx);
+diff --git a/rtsp.c b/rtsp.c
+index 94a6d44..3d341e4 100644
+--- a/rtsp.c
++++ b/rtsp.c
+@@ -1859,4 +1859,9 @@ void handle_pair_verify(rtsp_conn_info *conn, rtsp_message *req, rtsp_message *r
+     conn->ap2_pairing_context.verify_ctx =
+         pair_verify_new(PAIR_SERVER_HOMEKIT, NULL, NULL, NULL, config.airplay_device_id);
++    if (config.experimental_home_control && conn->ap2_pairing_context.verify_ctx &&
++        pair_verify_set_server_identifier(conn->ap2_pairing_context.verify_ctx, config.airplay_pi) < 0) {
++      pair_verify_free(conn->ap2_pairing_context.verify_ctx);
++      conn->ap2_pairing_context.verify_ctx = NULL;
++    }
+     if (!conn->ap2_pairing_context.verify_ctx) {
+       debug(1, "Error creating verify context");
+@@ -1930,4 +1935,9 @@ void handle_pair_setup(rtsp_conn_info *conn, rtsp_message *req, rtsp_message *re
+     conn->ap2_pairing_context.setup_ctx =
+         pair_setup_new(PAIR_SERVER_HOMEKIT, config.password, NULL, NULL, config.airplay_device_id);
++    if (config.experimental_home_control && conn->ap2_pairing_context.setup_ctx &&
++        pair_setup_set_server_identifier(conn->ap2_pairing_context.setup_ctx, config.airplay_pi) < 0) {
++      pair_setup_free(conn->ap2_pairing_context.setup_ctx);
++      conn->ap2_pairing_context.setup_ctx = NULL;
++    }
+     if (!conn->ap2_pairing_context.setup_ctx) {
+       debug(1, "Error creating setup context");
+diff --git a/shairport.c b/shairport.c
+index 147d3d0..ff7370d 100644
+--- a/shairport.c
++++ b/shairport.c
+@@ -1819,4 +1819,8 @@ int parse_options(int argc, char **argv) {
+ #endif
+   config.airplay_statusflags |= 1 << 2; // Audio cable is attached
++  const char *home_control = getenv("SPS_EXPERIMENTAL_HOME_CONTROL");
++  config.experimental_home_control = home_control != NULL && strcmp(home_control, "1") == 0;
++  if (config.experimental_home_control)
++    config.airplay_statusflags |= 1 << 10; // DeviceWasSetupForHKAccessControl
+   if (config.password != NULL) {
+     config.airplay_statusflags |= 1 << 7; // Password required
