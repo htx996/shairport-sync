@@ -12,6 +12,7 @@ test_dir=$(mktemp -d)
 cleanup() {
   local result=$?
   if (( result )); then
+    docker inspect --format '{{json .State.Health}}' "$receiver" "$second" >&2 || true
     docker logs "$receiver" >&2 || true
     docker logs "$second" >&2 || true
     docker logs "$panel" >&2 || true

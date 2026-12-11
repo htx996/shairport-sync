@@ -124,7 +124,8 @@ RUN chmod +x /usr/local/bin/entrypoint.sh && mkdir -p /config /run/dbus \
 
 VOLUME ["/config"]
 HEALTHCHECK --interval=15s --timeout=3s --start-period=15s --retries=3 \
-  CMD pgrep -x shairport-sync >/dev/null && \
+  CMD test -s /run/shairport-sync/receiver.pid && \
+      kill -0 "$(cat /run/shairport-sync/receiver.pid)" && \
       dbus-send --bus=unix:path=/run/shairport-sync/media-bus --print-reply --reply-timeout=1000 \
       --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetId >/dev/null
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
