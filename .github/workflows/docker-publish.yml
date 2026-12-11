@@ -64,7 +64,6 @@ jobs:
           if not re.fullmatch(r"[0-9A-Za-z._+-]+", version):
               raise SystemExit(f"Invalid version for {target}")
           print(f"version={version}")
-          print(f"mrp={int(experimental)}")
           PY
 
       - name: Build shairport-sync image
@@ -78,7 +77,9 @@ jobs:
           build-args: |
             SHAIRPORT_SYNC_REF=${{ steps.upstream.outputs.shairport_sync_ref }}
             NQPTP_REF=${{ steps.upstream.outputs.nqptp_ref }}
-            ENABLE_MRP_RELAY=${{ steps.upstream.outputs.mrp }}
+            ENABLE_MRP_RELAY=1
+            APPLE_HOME_PSI_UPPERCASE=1
+            APPLE_HOME_CONTROL_EXPERIMENT=${{ matrix.channel == 'experimental' && '1' || '0' }}
 
       - name: Build WebUI image
         uses: docker/build-push-action@v6
@@ -94,6 +95,8 @@ jobs:
       - name: Test built images
         env:
           UPSTREAM_VERSION: ${{ steps.upstream.outputs.version }}
+          CHECK_HOME_CONTROL_EXPERIMENT: ${{ matrix.channel == 'experimental' && '1' || '0' }}
+          LEGACY_RECEIVER: ${{ github.event_name == 'pull_request' && 'hanfu1997/airplay@sha256:fae1cb04c8ed416f1eedcb480f748e34d71fbcc396f5ba8da2bebeec378db569' || '' }}
         run: bash build/smoke-test.sh "airplay-ci:$CHANNEL" "airplay-panel-ci:$CHANNEL" "$UPSTREAM_VERSION"
 
       - name: Export test images

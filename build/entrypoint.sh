@@ -155,14 +155,16 @@ load_model_env
 echo "shairport-sync model identifier: $SPS_MODEL"
 
 install -d -m 0700 "$RUNTIME_DIR"
-rm -f "$RUNTIME_DIR/system-bus" "$RUNTIME_DIR/media-bus"
+rm -f "$RUNTIME_DIR/system-bus" "$RUNTIME_DIR/media-bus" "$RUNTIME_DIR/receiver.pid"
 start_avahi
 start_media_bus
 start_nqptp
 
 echo "starting shairport-sync with config: $CONFIG_FILE"
 shairport-sync -c "$CONFIG_FILE" -m avahi -v --dbus-default-message-bus=session &
-children+=("$!")
+receiver_pid=$!
+children+=("$receiver_pid")
+printf '%s\n' "$receiver_pid" > "$RUNTIME_DIR/receiver.pid"
 
 # Also let Docker's restart policy react to a failed timing, mDNS or D-Bus helper.
 # The old exec-based launcher left the receiver running when NQPTP died.

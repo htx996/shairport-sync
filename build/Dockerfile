@@ -7,6 +7,8 @@ ARG SHAIRPORT_SYNC_REF=master
 ARG NQPTP_REF=main
 ARG RAOP_AM_MODEL=""
 ARG ENABLE_MRP_RELAY=0
+ARG APPLE_HOME_PSI_UPPERCASE=0
+ARG APPLE_HOME_CONTROL_EXPERIMENT=0
 
 RUN set -eux; \
     if [ "$TARGETARCH" != "amd64" ]; then \
@@ -56,15 +58,18 @@ RUN set -eux; \
     make DESTDIR=/opt/root install
 
 COPY build/patch-model.py build/nas-device-id.h /src/
-COPY build/patches/20ccd642-dacp-http-bounds.patch /src/
+COPY build/patches/601ec0d-apple-home-psi.patch /src/
+COPY build/patches/2181-homekit-control.patch build/test-homekit-identity.c /src/
 
 RUN set -eux; \
     git clone https://github.com/mikebrady/shairport-sync.git; \
     cd shairport-sync; \
     git checkout "$SHAIRPORT_SYNC_REF"; \
-    if [ "$(git rev-parse HEAD)" = "7ce90d89529dd760488f20592a7cbff626672f6c" ]; then \
-      git apply --check /src/20ccd642-dacp-http-bounds.patch; \
-      git apply /src/20ccd642-dacp-http-bounds.patch; \
+    if [ "$APPLE_HOME_PSI_UPPERCASE" = 1 ]; then \
+      git apply /src/601ec0d-apple-home-psi.patch; \
+    fi; \
+    if [ "$APPLE_HOME_CONTROL_EXPERIMENT" = 1 ]; then \
+      git apply /src/2181-homekit-control.patch; \
     fi; \
     cp /src/nas-device-id.h .; \
     python3 /src/patch-model.py . "$RAOP_AM_MODEL"; \
@@ -83,6 +88,12 @@ RUN set -eux; \
       --with-dbus-interface \
       --with-mpris-interface "$@"; \
     make -j"$(nproc)"; \
+    if [ "$APPLE_HOME_CONTROL_EXPERIMENT" = 1 ]; then \
+      cc -DCONFIG_GCRYPT -pthread -I. /src/test-homekit-identity.c \
+        lib_pair_ap.a $(pkg-config --cflags --libs libgcrypt libsodium libplist-2.0) \
+        -o /tmp/test-homekit-identity; \
+      /tmp/test-homekit-identity; \
+    fi; \
     make DESTDIR=/opt/root install
 
 FROM debian:bookworm-slim AS runtime
@@ -123,4 +134,9 @@ RUN chmod +x /usr/local/bin/entrypoint.sh && mkdir -p /config /run/dbus \
     && dbus-uuidgen --ensure
 
 VOLUME ["/config"]
+HEALTHCHECK --interval=15s --timeout=3s --start-period=15s --retries=3 \
+  CMD test -s /run/shairport-sync/receiver.pid && \
+      kill -0 "$(cat /run/shairport-sync/receiver.pid)" && \
+      dbus-send --bus=unix:path=/run/shairport-sync/media-bus --print-reply --reply-timeout=1000 \
+      --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetId >/dev/null
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

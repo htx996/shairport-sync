@@ -184,7 +184,7 @@ GUI 部署也应在设备设置中添加 `/dev/snd -> /dev/snd`，重新创建�
 
 ## 更新镜像
 
-本项目会每小时自动检测上游 `mikebrady/shairport-sync` 和 `mikebrady/nqptp` 的新 commit，同时读取 `shairport-sync` 最新 Release 版本号。检测到 commit 或官方版本号变化后会更新 `upstream-versions.json`，再触发 GitHub Actions 重新编译并发布 Docker Hub 镜像。
+上游检查工作流每小时比较 `upstream-versions.json` 的锁定提交与上游分支，在运行摘要里提供差异链接。版本锁通过 PR 更新。PR 构建测试镜像，合并或按发布工作流执行后才发布正式镜像。
 
 如果上游没有变化，不会重复编译。如果上游改动导致 `SPS_MODEL` 补丁匹配失败，Actions 会失败并停止发布，避免推送不可用镜像。
 
@@ -363,13 +363,21 @@ docker logs --tail=80 airplay | grep 'avahi mode'
 
 多实例共用一套 Avahi 和 NQPTP。每台 NAS 只允许一个 NQPTP 占用 UDP 319/320。若由宿主或独立容器运行 NQPTP，AirPlay 容器设 `ENABLE_NQPTP=0`，共享 `ipc: host` 或相同 IPC 命名空间，并确保两端支持 smi11。给每个接收器独立的名称、端口或 IP、配置目录和声卡输出。多实例升级前先记录当前 `deviceid`，已有自定义端口或绑定 IP 的实例尤其需要比对。5.6.3 会为显式配置端口或地址的实例按名称派生 ID，旧实例可以通过 `general.airplay_device_id` 固定原来的 48 位 ID（例如按格式 `0xAABBCCDDEEFFL`）。不要在两个同时上线的实例复用同一个 ID。
 
+接收器镜像的 DNS-SD、家庭控制和音频输出仍按下面的步骤验收。Docker 的健康状态用于检查接收器进程和私有 D-Bus 的响应，可用 `docker inspect --format '{{.State.Health.Status}}' airplay` 查看。
+
 ### 配对和播放验收
 
-1. 备份现有 `config/`、`data/`，记录运行镜像的 digest 和 Bonjour `_airplay._tcp` 的 `deviceid`、`pi`、`pk`、型号和端口。
+1. 备份现有 `config/`、`data/`，记录运行镜像的 digest 和 Bonjour `_airplay._tcp` 的 `deviceid`、`pi`、`pk`、`psi`、型号和端口。
 2. 使用 PR 的 `nas-stable` 测试镜像，保留原主机网络、名称、接口、型号及挂载。先停止原接收器再启动测试接收器，避免同一身份和 PTP 端口同时上线。
 3. 对比 Bonjour 身份，验证已有的家庭房间与扬声器条目、iPhone 和 Mac 播放、Harman Kardon 对应的 ALSA 输出、音量、重启后的发现和再次播放。升级过程无需先删除家庭里的扬声器。上游稳定版的 HomeKit 控制器配对记录保存在进程内存；沿用本项目的配置目录可以保留原设置，无法让上游内存记录跨进程持久化。
-4. 分别检查两个位置。先从设备 A 推送音乐，看看设备 B 的控制中心能否显示和操作播放，再检查 Apple 家庭 App 的扬声器详情。实验版启用上游 MRP Relay，主要影响第一个场景，家庭 App 的「不可控制」需单独确认。上游仍在调查第三方接收器的 Home 界面限制，已有报告表明仅切换宣传型号不足以启用家庭媒体卡片。[上游问题 #2182](https://github.com/mikebrady/shairport-sync/issues/2182)
-5. 出现回归时，停止测试接收器，在原配置挂载上恢复已记录的镜像版本。
+4. 先从设备 A 推送音乐，检查设备 B 的控制中心，再到 Apple 家庭 App 的扬声器详情检查歌名、封面、换曲、播放／暂停和音量，最后验证 Siri。稳定和实验镜像都启用 MRP Relay 并使用大写 `psi`。家庭 App 和 Siri 仍需真机验证。 [上游大写 `psi` 测试报告](https://github.com/mikebrady/shairport-sync/discussions/2181#discussioncomment-20303263)
+5. 如果原有家庭条目或 Siri 识别出现回归，接收器可通过 `SPS_LEGACY_PSI=1` 恢复小写 `psi`。环境变量变更后需要重建该接收器容器，并沿用原网络和挂载。其他回归可在原配置挂载上恢复步骤 1 记录的镜像版本。
+
+#### 试验 `pi` 配对标识和 HomeKit 状态位
+
+`nas-experimental` 接收器包含 #2181 后续实验。给独立测试接收器设置 `SPS_EXPERIMENTAL_HOME_CONTROL=1`，启动时会公布 HomeKit 状态 bit 10，`pair-setup` 和 `pair-verify` 会使用 `pi` 作为协议标识。签名密钥和 Bonjour `pk` 沿用原设备 ID 派生方式。实验开关默认关闭，稳定通道保持原行为。
+
+使用独立配置目录和新的设备身份测试，避免改动原有家庭条目。验证时由家庭中枢 HomePod 发起播放，查看家庭 App 是否出现封面和控件，并检查播放／暂停与音量。切换已有接收器的协议标识仍可能需要重新添加家庭条目。 [维护者实验反馈](https://github.com/mikebrady/shairport-sync/discussions/2181#discussioncomment-20314530)
 
 ### Metadata、D-Bus 与 MPRIS
 

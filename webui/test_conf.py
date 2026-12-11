@@ -246,6 +246,33 @@ def test_container_discovery_uses_image_when_name_is_rewritten():
     assert choose_shairport_container([receiver]) is receiver
 
 
+def test_container_discovery_rejects_unrelated_running_container():
+    unrelated = fake_container("note-service", "example/notes:latest")
+
+    assert choose_shairport_container([unrelated]) is None
+
+
+def test_container_discovery_rejects_image_repository_prefix_collisions():
+    similar = fake_container("audio-tools", "hanfu1997/airplay-tools:latest")
+    mirrored = fake_container("unrelated-mirror", "mirror.example/hanfu1997/airplay:latest")
+
+    assert choose_shairport_container([similar, mirrored]) is None
+
+
+def test_container_discovery_accepts_docker_hub_alias_and_digest():
+    receiver = fake_container("second-room", "index.docker.io/hanfu1997/airplay@sha256:" + "a" * 64)
+
+    assert choose_shairport_container([receiver]) is receiver
+
+
+def test_container_discovery_keeps_custom_image_hint_for_stopped_receiver(monkeypatch):
+    monkeypatch.setattr(app_module, "AIRPLAY_IMAGE_HINTS", ("example/custom-receiver",))
+    receiver = fake_container("second-room", "example/custom-receiver:v1", status="exited")
+    unrelated = fake_container("note-service", "example/notes:latest")
+
+    assert choose_shairport_container([unrelated, receiver]) is receiver
+
+
 def test_realtime_volume_does_not_persist_unsaved_settings(monkeypatch):
     saved_settings = normalize_settings(
         {
