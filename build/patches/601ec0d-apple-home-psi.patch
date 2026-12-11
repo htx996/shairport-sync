@@ -1,0 +1,17 @@
+Subject: Advertise uppercase psi with a legacy compatibility option
+Based-on: https://github.com/nanocraftmr/shairport-sync/commit/601ec0dd674366cc18a2724af1aa335383530c50
+
+diff --git a/shairport.c b/shairport.c
+--- a/shairport.c
++++ b/shairport.c
+@@ -1979,4 +1979,8 @@ int parse_options(int argc, char **argv) {
+   char *psi_uuid = malloc(UUID_STR_LEN + 1); // leave space for the NUL at the end
+-  // Produces a UUID string at uuid consisting of lower-case letters
+-  uuid_unparse_lower(result, psi_uuid);
++  const char *legacy_psi = getenv("SPS_LEGACY_PSI");
++  if (legacy_psi != NULL && strcmp(legacy_psi, "1") == 0) {
++    uuid_unparse_lower(result, psi_uuid);
++  } else {
++    uuid_unparse_upper(result, psi_uuid);
++  }
+   config.airplay_psi = psi_uuid;

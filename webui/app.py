@@ -639,7 +639,7 @@ def shairport_container_score(container: Any) -> int:
         score += 80
     if name == CONTAINER_NAME.lower() or name.endswith(f"-{CONTAINER_NAME.lower()}-1"):
         score += 50
-    if getattr(container, "status", "") == "running":
+    if score > 0 and getattr(container, "status", "") == "running":
         score += 10
     return score
 
