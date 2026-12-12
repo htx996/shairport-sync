@@ -30,6 +30,7 @@ static int locked, resets;
 typedef struct {
   int ap2_play_enabled, ap2_immediate_flush_requested;
   uint32_t ap2_immediate_flush_until_sequence_number;
+  uint64_t ap2_seek_requested_ns, ap2_packet_seek_ns;
   struct { int inUse, active; uint32_t flushFromSeq, flushUntilSeq; }
       ap2_deferred_flush_requests[1];
 } connection;

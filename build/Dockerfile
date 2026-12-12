@@ -59,6 +59,7 @@ RUN set -eux; \
 
 COPY build/test-ap2-seek.py build/patches/ap2-seek-resume.patch /src/
 COPY build/test-ap2-stream.py build/patches/ap2-buffered-timeline.patch /src/
+COPY build/patches/ap2-seek-anchor.patch /src/
 COPY build/live-eq.h build/test-live-eq.c build/patches/live-eq.patch /src/
 COPY build/patch-model.py build/nas-device-id.h /src/
 COPY build/patches/601ec0d-apple-home-psi.patch /src/
@@ -73,6 +74,7 @@ RUN set -eux; \
     cp /src/live-eq.h .; \
     git apply /src/live-eq.patch; \
     git apply /src/ap2-buffered-timeline.patch; \
+    git apply /src/ap2-seek-anchor.patch; \
     python3 /src/test-ap2-seek.py .; \
     python3 /src/test-ap2-stream.py .; \
     cc -O2 -Wall -Wextra -Werror -pthread /src/test-live-eq.c -lm -o /tmp/test-live-eq; \
