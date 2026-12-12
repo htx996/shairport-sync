@@ -89,7 +89,8 @@ static uint64_t largest_gap, last_put;
 static uint32_t expected_first_seq;
 static uint64_t first_due;
 static int trace_active, rotate_anchor, replace_on_read;
-static uint64_t replacement_time;
+static uint64_t replacement_time, resume_time;
+static int hold_on_read, scheduled_resume;
 static unsigned stamped;
 static int stale_delivered;
 static uint64_t get_absolute_time_in_ns(void) { return now; }
@@ -110,6 +111,12 @@ static int ptp_get_clock_info(uint64_t *id,uint64_t *sample,uint64_t *offset,
 #define local_time_to_frame local_ptp_time_to_frame
 static void advance(unsigned us) {
   now += (uint64_t)us*1000;
+  if(resume_time && now>=resume_time) {
+    if(scheduled_resume) set_ptp_anchor_info(active,1,base+rate,resume_time+1000000000ULL);
+    else set_ptp_anchor_info(active,1,base,resume_time);
+    active->ap2_play_enabled=1;
+    resume_time=0;
+  }
   if(second_seek && now>=second_at) {
     second_seek=0;
     active->ap2_seek_requested_ns=now;
@@ -133,6 +140,12 @@ static ssize_t read_mock(buffered_tcp_desc *q,void *dst,size_t count,size_t *lef
   for(size_t i=0;i<count;i++){
     ((char*)dst)[i]=*q->toq++;
     if(q->toq==q->buffer+q->buffer_max_size) q->toq=q->buffer;
+  }
+  if(count>=12 && hold_on_read && !--hold_on_read) {
+    // The reader was already inside a blocking read when RTSP paused.
+    active->ap2_play_enabled=0;
+    reset_ptp_anchor_info(active);
+    resume_time=replacement_time;
   }
   // A new rate anchor can arrive during the read of the first usable
   // audio, after earlier audio headers have already passed the flush point.
@@ -384,8 +397,9 @@ static void trace_test(uint32_t endpoint, uint32_t target, unsigned advance_by,
 // FLUSHBUFFERED may describe the end of the old RTP timeline, while
 // audio at or just after the endpoint starts a new RTP range. Keep the measured
 // timing offsets but use synthetic sequence numbers and timestamps in CI.
-enum restart { RESET_OK, MARKER_RESET, DRAINED_RESET, LATE_RESET, MIXED_RESET, PRIMED_RESET, OFFSET, OLD_CLOCK, SCHEDULED_RESET, STALE_REQUEST,
-               CONTINUATION, NO_TARGET, BAD_MAC, OLD_AUDIO, OUT_OF_RANGE };
+enum restart { RESET_OK, MARKER_RESET, DRAINED_RESET, LATE_RESET, MIXED_RESET, PRIMED_RESET,
+               HELD_RESET, OFFSET, OLD_CLOCK, SCHEDULED_RESET, STALE_REQUEST,
+               CONTINUATION, NO_TARGET, BAD_MAC, OLD_AUDIO, HELD_OLD, HELD_FUTURE, HELD_WAIT, OUT_OF_RANGE };
 static void restart_test(uint32_t hz, uint32_t target, uint32_t start, double lead,
                          unsigned enable_ms, unsigned arrival_ms, enum restart mode, unsigned offset) {
   rate=hz; trace_active=1; now=10000000000ULL;
@@ -406,11 +420,17 @@ static void restart_test(uint32_t hz, uint32_t target, uint32_t start, double le
   active=&c;
   if(mode==STALE_REQUEST) c.ap2_seek_requested_ns-=3000000000ULL;
   now+=(uint64_t)arrival_ms*1000000;
-  base=start-(uint32_t)(hz*(lead+(arrival_ms-enable_ms)*.001));
+  int held=mode==HELD_RESET || mode==HELD_OLD || mode==HELD_FUTURE || mode==HELD_WAIT;
+  base=start-(uint32_t)(hz*(lead+(held?0:(arrival_ms-enable_ms)*.001)));
   uint64_t anchor=10000000000ULL+(uint64_t)enable_ms*1000000;
   int audio_prefix = mode==LATE_RESET || mode==PRIMED_RESET ||
                      mode==MIXED_RESET || mode==OLD_AUDIO;
-  if(audio_prefix) {
+  if(held) {
+    scheduled_resume=mode==HELD_FUTURE;
+    hold_on_read=mode==HELD_OLD ? 2 : 1;
+    replacement_time=anchor;
+    set_ptp_anchor_info(&c,1,base,now);
+  } else if(audio_prefix) {
     replace_on_read=1;
     replacement_time=anchor;
     set_ptp_anchor_info(&c,1,start+hz,anchor);
@@ -418,10 +438,11 @@ static void restart_test(uint32_t hz, uint32_t target, uint32_t start, double le
   else if(mode==SCHEDULED_RESET) set_ptp_anchor_info(&c,1,base+hz,anchor+1000000000ULL);
   else set_ptp_anchor_info(&c,1,base,anchor);
   // Supply old buffered audio up to (but excluding) the requested sequence.
-  if(mode!=OFFSET && mode!=MARKER_RESET && mode!=MIXED_RESET)
+  if(mode==HELD_OLD) enqueue(&q,endpoint-1,start-1024);
+  if(!held && mode!=OFFSET && mode!=MARKER_RESET && mode!=MIXED_RESET)
     enqueue(&q,endpoint-1,mode==OLD_AUDIO?start-(offset+1)*1024:
             (mode==CONTINUATION?start:target)-1024);
-  if(mode!=OFFSET && mode!=DRAINED_RESET) {
+  if(!held && mode!=OFFSET && mode!=DRAINED_RESET) {
     for(unsigned j=0;j<offset;j++) {
       if(audio_prefix && (mode!=MIXED_RESET || j)) {
         enqueue(&q,(endpoint+j)&0x7fffff,start-(offset-j)*1024-(mode==LATE_RESET?hz:0));
@@ -441,10 +462,13 @@ static void restart_test(uint32_t hz, uint32_t target, uint32_t start, double le
   else {
     assert(delivered==150 && largest_gap<50000000ULL);
     assert(!replace_on_read);
-    if(mode<=PRIMED_RESET) {
+    assert(!hold_on_read && !resume_time);
+    if(mode<=HELD_RESET) {
       printf("restart rate=%u offset=%u lead=%.3f first=%.1fms due=%.1fms\n",hz,offset,lead,wait,due);
       fflush(stdout);
-      assert(wait<500 && due<800 && due>=wait+240 && c.ap2_seek_shift);
+      if(held) assert(wait>=enable_ms && wait<enable_ms+250 && due<enable_ms+500);
+      else assert(wait<500 && due<800);
+      assert(due>=wait+240 && c.ap2_seek_shift);
     } else assert(wait>(lead-1)*1000 && !c.ap2_seek_shift);
   }
   bad_auth=trace_active=0; active=NULL;
@@ -512,6 +536,17 @@ int main(void) {
     for(int mode=WRONG_ENDPOINT;mode<=BAD_AUTH;mode++) seek_test(mode,hz,3.0);
   }
   for(unsigned hz=44100;hz<=48000;hz+=3900) {
+    // Audio arrived before resume, already one block beyond flushUntilSeq.
+    restart_test(hz,1650000000U,2890000000U,2.482908,146,66,HELD_RESET,1);
+    restart_test(hz,2890000000U,114000000U,1.948226,217,180,HELD_RESET,1);
+    restart_test(hz,3910000000U,3800000U,3.929729,546,147,HELD_RESET,1);
+    restart_test(hz,4230000000U,2590000000U,3.523947,45,27,HELD_RESET,1);
+    restart_test(hz,9900000U,3330000000U,1.766449,73,119,MARKER_RESET,1);
+    restart_test(hz,1100000000U,544000000U,1.948226,217,180,HELD_OLD,1);
+    restart_test(hz,1100000000U,544000000U,1.948226,217,180,HELD_FUTURE,1);
+    restart_test(hz,1100000000U,544000000U,1.948226,217,180,HELD_WAIT,3);
+    restart_test(hz,1100000000U,1100000000U-20*hz,1.948226,217,180,HELD_WAIT,1);
+    restart_test(hz,1100000000U,544000000U,1.050000,217,180,HELD_WAIT,1);
     restart_test(hz,3000000000U,1350000000U,6.594155,90,97,RESET_OK,0);
     restart_test(hz,3700000000U,1075000000U,7.437594,81,101,RESET_OK,0);
     restart_test(hz,1100000000U,544000000U,4.861804,85,104,RESET_OK,0);
