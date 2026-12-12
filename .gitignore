@@ -10,3 +10,6 @@ __pycache__/
 # Per-receiver AirPlay identity
 /config/airplay-device-id
 /config/airplay-device-id.*
+
+/config/live-eq.v1
+/data/favorite-eq.v1

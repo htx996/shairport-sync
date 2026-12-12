@@ -57,6 +57,7 @@ RUN set -eux; \
     make -j"$(nproc)"; \
     make DESTDIR=/opt/root install
 
+COPY build/live-eq.h build/test-live-eq.c build/patches/live-eq.patch /src/
 COPY build/patch-model.py build/nas-device-id.h /src/
 COPY build/patches/601ec0d-apple-home-psi.patch /src/
 COPY build/patches/2181-homekit-control.patch build/test-homekit-identity.c /src/
@@ -66,6 +67,10 @@ RUN set -eux; \
     git clone https://github.com/mikebrady/shairport-sync.git; \
     cd shairport-sync; \
     git checkout "$SHAIRPORT_SYNC_REF"; \
+    cp /src/live-eq.h .; \
+    git apply /src/live-eq.patch; \
+    cc -O2 -Wall -Wextra -Werror -pthread /src/test-live-eq.c -lm -o /tmp/test-live-eq; \
+    /tmp/test-live-eq; \
     git apply /src/alsa-recover-xrun-before-write.patch; \
     python3 /src/test-alsa-xrun.py audio_alsa.c; \
     if [ "$APPLE_HOME_PSI_UPPERCASE" = 1 ]; then \
@@ -127,6 +132,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
       libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
+LABEL io.htx996.live-eq="1"
 ENV TZ=Asia/Shanghai
 
 COPY --from=builder /opt/root/ /

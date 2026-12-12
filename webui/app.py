@@ -8,8 +8,10 @@ import re
 import shutil
 import struct
 import subprocess
+import tempfile
 import time
 import wave
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -758,6 +760,71 @@ def truthy(value: Any) -> bool:
     if isinstance(value, bool):
         return value
     return clean_inline_text(value).lower() in {"true", "1", "yes", "on"}
+
+
+def read_live_eq(path: Path) -> dict[str, Any]:
+    # Separate from the retired convolution settings, even on upgraded NAS volumes.
+    bypass = {"enabled": False, "gains": [0] * len(EQ_BANDS)}
+    try:
+        raw = path.read_bytes()
+        if not re.fullmatch(rb"EQ1 [01](?: -?[0-9]{1,2}){7}\n", raw):
+            return bypass
+        fields = raw.split()
+        gains = [int(field) / 2 for field in fields[2:]]
+        if any(abs(db) > 12 for db in gains):
+            return bypass
+        return {"enabled": fields[1] == b"1", "gains": gains}
+    except OSError:
+        return bypass
+
+
+def live_eq_supported() -> bool | None:
+    if docker is None:
+        return None
+    try:
+        with closing(docker.from_env(timeout=2)) as client:
+            receiver, _ = resolve_shairport_container(client)
+            if receiver is not None and receiver.status == "running":
+                return docker_container_labels(receiver).get("io.htx996.live-eq") == "1"
+    except Exception:
+        app.logger.warning("Could not check receiver EQ support")
+    return None
+
+
+@app.get("/api/live-eq")
+def get_live_eq() -> Response:
+    favorite = DATA_DIR / "favorite-eq.v1"
+    return jsonify(
+        **read_live_eq(CONFIG_DIR / "live-eq.v1"),
+        favorite=read_live_eq(favorite)["gains"] if favorite.is_file() else None,
+        supported=live_eq_supported(),
+    )
+
+
+@app.post("/api/live-eq")
+@app.post("/api/live-eq/favorite")
+def save_live_eq() -> Response:
+    if not request.is_json:
+        abort(415)
+    payload = request_payload()
+    enabled, gains = payload.get("enabled"), payload.get("gains")
+    if (type(enabled) is not bool or not isinstance(gains, list) or len(gains) != len(EQ_BANDS)
+            or any(type(db) not in (float, int) or not -12 <= db <= 12 or db * 2 != int(db * 2)
+                   for db in gains)):
+        abort(400, description="Expected seven gains in half-dB steps between -12 and +12.")
+    path = (DATA_DIR / "favorite-eq.v1" if request.path.endswith("/favorite")
+            else CONFIG_DIR / "live-eq.v1")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = f"EQ1 {int(enabled)} " + " ".join(str(int(db * 2)) for db in gains) + "\n"
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        pending = Path(tmp.name)
+        try:
+            tmp.write(line.encode("ascii"))
+            tmp.close()
+            pending.replace(path)
+        finally:
+            pending.unlink(missing_ok=True)
+    return jsonify(enabled=enabled, gains=gains)
 
 
 @app.get("/")
