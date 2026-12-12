@@ -53,17 +53,23 @@
          reset_ptp_anchor_info(conn);
 --- a/rtp.c
 +++ b/rtp.c
-@@ -1389,6 +1389,9 @@
+@@ -1389,6 +1389,15 @@
 
    // these can be modified if the master clock changes over time
 
-+  // A sender update always takes precedence over local seek recovery.
++  // Repeating the same anchor must not restore the entire pre-seek delay.
++  // A changed clock, RTP origin or start time still supersedes local recovery.
 +  conn->ap2_anchor_generation++;
-+  conn->ap2_seek_shift = 0;
++  if (clock_id != conn->anchor_clock || rtptime != conn->anchor_rtptime ||
++      networktime != conn->anchor_time) {
++    if (conn->ap2_seek_shift)
++      debug(1, "AirPlay 2: changed sender anchor replaces local seek correction.");
++    conn->ap2_seek_shift = 0;
++  }
    conn->anchor_rtptime = rtptime;
    conn->anchor_time = networktime;
    conn->anchor_clock = clock_id;
-@@ -1428,6 +1431,8 @@
+@@ -1428,6 +1437,8 @@
    if (rc != 0)
      debug(1, "Connection %d: reset_ptp_anchor_info can not lock reference_time_mutex: error %d.",
            conn->connection_number, rc);
@@ -72,7 +78,7 @@
    conn->anchor_remote_info_is_valid = 0;
    conn->rtp_timestamp_extension_reference_is_valid = 0;
    if (rc == 0)
-@@ -1540,7 +1545,10 @@
+@@ -1540,7 +1551,10 @@
        if (anchorRTPExtended != NULL) {
          // Use the current rate in case the stream format has changed.
          int64_t added_latency = (int64_t)(config.audio_backend_latency_offset * conn->input_rate);
@@ -107,7 +113,7 @@
      if (ssrc != SSRC_NONE && !ssrc_is_recognised(ssrc))
        break;
      if (ssrc != SSRC_NONE && distance <= (int32_t)rate && distance >= 0) {
-@@ -86,6 +91,109 @@
+@@ -86,6 +91,129 @@
    return result;
  }
 
@@ -115,11 +121,18 @@
 +  return ap2_find_run(q, now_rtp, rate, SSRC_NONE, 0);
 +}
 +
++// Keep the last audio boundary separately. Control headers consume sequence
++// numbers but their timestamps do not describe the preceding audio.
++typedef struct {
++  uint32_t seq, timestamp, ssrc;
++  unsigned markers;
++} ap2_seek_history;
++
 +// Only an immediate FLUSHBUFFERED can arm this fallback. Verify its target
 +// against the encrypted packet's authenticated timestamp before changing
 +// the timeline. Try the regular queue lookahead first on every wakeup.
 +static int ap2_align_seek(rtsp_conn_info *conn, uint64_t request, uint32_t seq,
-+                          uint32_t timestamp, uint32_t ssrc, int continues_run,
++                          uint32_t timestamp, uint32_t ssrc, const ap2_seek_history *prior,
 +                          uint8_t *packet, ssize_t length, uint8_t *scratch) {
 +  uint32_t rate = conn->input_rate;
 +  if (!rate || !conn->session_key || length <= 36 || !ssrc_is_recognised(ssrc))
@@ -140,6 +153,18 @@
 +          matches, blocks, delta);
 +    return 0;
 +  }
++
++  // Accept a short sequence gap only with evidence of the boundary:
++  // consecutive control blocks, or an old audio block ending at flushUntilTS.
++  int32_t distance = a_minus_b_mod23(seq, prior->seq);
++  int have_audio = prior->ssrc != SSRC_NONE && ssrc_is_recognised(prior->ssrc);
++  uint32_t step = have_audio ? get_ssrc_block_length(prior->ssrc) : 0;
++  int old_tail = have_audio && distance == blocks + 1 && prior->timestamp + step == target;
++  int boundary = blocks == 0 || prior->markers >= (unsigned)blocks || old_tail;
++  int continues_run = have_audio && prior->ssrc == ssrc && distance > 0 &&
++                      distance <= blocks + 1 &&
++                      (timestamp == prior->timestamp + step ||
++                       timestamp == prior->timestamp + (uint32_t)distance * step);
 +
 +  uint8_t nonce[12] = {0};
 +  memcpy(nonce + 4, packet + length - 8, 8);
@@ -173,13 +198,13 @@
 +  int playhead_match = fresh && target_ahead >= -(int32_t)rate / 2 &&
 +                       target_ahead <= (int32_t)rate && delta > 0;
 +  // Some senders use flushUntilTS for the end of the discarded run.
-+  // At that exact sequence the authenticated audio can start a new RTP
++  // At the first usable block the authenticated audio can start a new RTP
 +  // epoch. Restrict this exception to hour-scale jumps in BOTH comparisons,
 +  // a clock that started during this request and a break in packet timing.
 +  // Bound the first packet to three minutes ahead (observed up to 143s).
 +  // Nearby mismatches, queued continuations and scheduled starts still wait.
 +  const int64_t epoch_gap = (int64_t)rate * 3600;
-+  int epoch_reset = fresh && blocks == 0 && !continues_run &&
++  int epoch_reset = fresh && boundary && !continues_run &&
 +                    conn->last_anchor_local_time >= request && anchor_ahead <= 0 &&
 +                    (delta > epoch_gap || delta < -epoch_gap) &&
 +                    (target_ahead > epoch_gap || target_ahead < -epoch_gap) &&
@@ -205,19 +230,28 @@
 +  pthread_mutex_unlock(&conn->reference_time_mutex);
 +  pthread_mutex_unlock(&conn->flush_mutex);
 +  if (aligned > 0 && epoch_reset)
-+    debug(1, "AirPlay 2: new RTP timeline at exact seek endpoint %u, anchor lead %.3f s.",
-+          seq, anchor_ahead * 1e-9);
++    debug(1, "AirPlay 2: new RTP timeline at block %u (seq delta %d, markers %u, old tail %d).",
++          seq, blocks, prior->markers, old_tail);
 +  if (aligned == 0)
 +    debug(1, "AirPlay 2: seek timing rejected (active %d, seq delta %d, RTP delta %d, "
-+          "target lead %.3f s, anchor lead %.3f s, fresh %d).",
-+          same_request, blocks, delta, (double)target_ahead / rate, anchor_ahead * 1e-9, fresh);
++          "target lead %.3f s, anchor lead %.3f s, fresh %d, markers %u, old tail %d, continuous %d).",
++          same_request, blocks, delta, (double)target_ahead / rate, anchor_ahead * 1e-9, fresh,
++          prior->markers, old_tail, continues_run);
 +  return aligned;
 +}
 +
  void addADTStoPacket(uint8_t *packet, int packetLen, int rate, int channel_configuration) {
    // https://stackoverflow.com/questions/18862715/how-to-generate-the-aac-adts-elementary-stream-with-android-mediacodec
    // with thanks!
-@@ -256,6 +364,10 @@
+@@ -227,6 +355,7 @@
+   uint32_t payload_ssrc =
+       SSRC_NONE; // this is the SSRC of the payload
+   uint32_t previous_ssrc = SSRC_NONE;
++  ap2_seek_history prior = {0};
+
+   uint32_t seq_no =
+       0; // audio packet number. Initialised to avoid a "possibly uninitialised" warning.
+@@ -256,6 +385,10 @@
    int held_flush_endpoint = 0;
    int at_deferred_boundary = 0;
    uint64_t resume_at = 0;
@@ -228,7 +262,18 @@
 
    int very_early_packets_signalled = 0;
    // double requested_lead_time = 0.0; // normal lead time minimum -- maybe  it should be about 0.1
-@@ -515,4 +627,8 @@
+@@ -346,3 +479,9 @@
+-            if (payload_ssrc != SSRC_NONE) // ignore intervening SSRC blocks
++            if (payload_ssrc != SSRC_NONE) {
+               previous_ssrc = payload_ssrc;
++              prior = (ap2_seek_history){previous_seqno, previous_timestamp, payload_ssrc, 0};
++            } else if (blocks_read > 1 && prior.markers < 2) {
++              prior.markers++;
++            }
++            if (seq_no != ((previous_seqno + 1) & 0x7fffff))
++              prior.markers = 0;
+             payload_ssrc = nctohl(&packet[8]);
+@@ -515,4 +654,8 @@
            if (flush_finished != 0) {
 +            seek_started = conn->ap2_seek_requested_ns;
 +            seek_wait = 0;
@@ -237,7 +282,7 @@
              // If the sender has not resumed yet, keep the first eligible
              // block rather than reading past it when the rate changes.
              held_flush_endpoint = !play_enabled && !new_audio_block_needed &&
-@@ -697,6 +813,34 @@
+@@ -697,6 +840,31 @@
              if (blocks_read < resume_at) {
                new_audio_block_needed = 1;
                continue;
@@ -251,11 +296,8 @@
 +              // track. Require the following two blocks on the same run.
 +              if (now - seek_wait >= 150000000ULL &&
 +                  ap2_find_run(buffered_audio, timestamp, conn->input_rate, payload_ssrc, seq_no) == 1) {
-+                int continues_run = blocks_read > 1 && previous_ssrc == payload_ssrc &&
-+                                    seq_no == ((previous_seqno + 1) & 0x7fffff) &&
-+                                    timestamp - previous_timestamp == get_ssrc_block_length(payload_ssrc);
 +                int result = ap2_align_seek(conn, seek_started, seq_no, timestamp,
-+                                            payload_ssrc, continues_run, packet, nread, m);
++                                            payload_ssrc, &prior, packet, nread, m);
 +                if (result < 0) {
 +                  usleep(10000);
 +                  continue;
@@ -272,7 +314,7 @@
              }
            } else {
              resume_at = 0;
-@@ -860,11 +1004,22 @@
+@@ -860,11 +1028,22 @@
                        }
                      }
                      if (skip_this_block == 0) {
@@ -309,34 +351,87 @@
      abuf->resend_time = 0;
      abuf->length = 0; // may not be needed
 
-@@ -3585,6 +3590,16 @@
+@@ -3585,6 +3590,69 @@
    debug(2, "Connection %d: player terminated.", conn->connection_number);
  }
 
 +#ifdef CONFIG_AIRPLAY_2
-+static void report_seek_output(uint64_t request, uint64_t *reported) {
-+  if (request && request != *reported) {
-+    *reported = request;
-+    debug(1, "AirPlay 2: first output submission %.1f ms after seek.",
-+          (get_absolute_time_in_ns() - request) / 1.0e6);
++// Examine only post-volume PCM accepted by ALSA. Discard dither-level
++// samples, keep no audio and stop checking once a signal is found.
++static int seek_pcm_signal(const uint8_t *data, size_t count, sps_format_t format) {
++  size_t bytes = sps_format_sample_size(format);
++  int big = 0, bits = 0;
++  switch (format) {
++  case SPS_FORMAT_S16_BE: big = 1; bits = 16; break;
++  case SPS_FORMAT_S16_LE: bits = 16; break;
++  case SPS_FORMAT_S24_BE: case SPS_FORMAT_S24_3BE: big = 1; bits = 24; break;
++  case SPS_FORMAT_S24_LE: case SPS_FORMAT_S24_3LE: bits = 24; break;
++  case SPS_FORMAT_S32_BE: big = 1; bits = 32; break;
++  case SPS_FORMAT_S32_LE: bits = 32; break;
++  case SPS_FORMAT_S16: case SPS_FORMAT_S24: case SPS_FORMAT_S32: {
++    uint16_t one = 1;
++    big = !*(const uint8_t *)&one;
++    bits = format == SPS_FORMAT_S16 ? 16 : (format == SPS_FORMAT_S24 ? 24 : 32);
++    break;
 +  }
++  default: return -1;
++  }
++  if (bytes < (size_t)bits / 8 || bytes > 4)
++    return -1;
++  for (size_t i = 0; i < count; i++, data += bytes) {
++    // Take the top 16 significant bits, including for 24-in-32 containers.
++    size_t hi = big ? bytes - bits / 8 : bits / 8 - 1;
++    int16_t sample = (int16_t)((data[hi] << 8) | data[big ? hi + 1 : hi - 1]);
++    if (sample > 4 || sample < -4)
++      return 1;
++  }
++  return 0;
++}
++
++static void report_seek_output(uint64_t request, uint64_t *pending, const void *buf,
++                               int frames, int written, int muted) {
++  if (request) {
++    *pending = request;
++    debug(1, "AirPlay 2: first output submission %.1f ms after seek "
++          "(%s returned %d for %d frames, software mute %d).",
++          (get_absolute_time_in_ns() - request) / 1.0e6, config.output->name, written, frames, muted);
++  }
++  if (!*pending)
++    return;
++  uint64_t elapsed = get_absolute_time_in_ns() - *pending;
++  if (strcmp(config.output->name, "alsa") != 0 || elapsed > 180000000000ULL) {
++    *pending = 0;
++    return;
++  }
++  if (written <= 0 || written > frames || muted)
++    return;
++  int signal = seek_pcm_signal(buf,
++      (size_t)written * CHANNELS_FROM_ENCODED_FORMAT(config.current_output_configuration),
++      FORMAT_FROM_ENCODED_FORMAT(config.current_output_configuration));
++  if (signal > 0)
++    debug(1, "AirPlay 2: ALSA accepted PCM above noise threshold %.1f ms after seek.",
++          elapsed / 1.0e6);
++  else if (request)
++    debug(1, "AirPlay 2: first ALSA block signal check %d (0 quiet, -1 unsupported).", signal);
++  if (signal != 0)
++    *pending = 0;
 +}
 +#endif
 +
  void *player_thread_func(void *arg) {
    rtsp_conn_info *conn = (rtsp_conn_info *)arg;
  #ifdef CONFIG_METADATA
-@@ -3845,6 +3860,9 @@
+@@ -3845,6 +3913,9 @@
 
    // uint32_t flush_to_frame;
    // int enable_flush_to_frame = 0;
 +#ifdef CONFIG_AIRPLAY_2
-+  uint64_t reported_seek = 0;
++  uint64_t pending_seek = 0;
 +#endif
    int request_resync = 0;      // will be set if a big discontinuity is detected
    uint32_t frames_to_skip = 0; // when a discontinuity is registered
    int skipping_frames_at_start_of_play = 0;
-@@ -3877,6 +3895,7 @@
+@@ -3877,6 +3948,7 @@
      request_resync = 0;
      if (inframe) {
  #ifdef CONFIG_AIRPLAY_2
@@ -344,33 +439,52 @@
        // Only the player owns these estimates. A fresh buffered timeline must
        // not inherit skipped frames or the previous 40 samples of clock error.
        if (conn->airplay_type == ap_2 && conn->airplay_stream_type == buffered_stream &&
-@@ -5032,6 +5051,9 @@
+@@ -5030,8 +5102,14 @@
+
+                     // now, see if we are skipping some or all of these frames
                      if (frames_to_skip == 0) {
-                       config.output->play(conn->outbuf, play_samples, sample_type,
+-                      config.output->play(conn->outbuf, play_samples, sample_type,
++                      int written = config.output->play(conn->outbuf, play_samples, sample_type,
                                            inframe->timestamp, should_be_time);
 +#ifdef CONFIG_AIRPLAY_2
-+                      report_seek_output(packet_seek, &reported_seek);
++                      report_seek_output(packet_seek, &pending_seek, conn->outbuf,
++                                         play_samples, written, conn->software_mute_enabled);
++#else
++                      (void)written;
 +#endif
                        frames_played += play_samples;
                        conn->total_frames_sent_to_play += play_samples;
                      } else {
-@@ -5068,6 +5090,10 @@
-                         config.output->play(play_starting_point, play_samples - frames_to_skip,
+@@ -5065,9 +5143,16 @@
+                             should_be_time +
+                             ((uint64_t)frames_to_skip * 1000000000) / output_rate;
+
+-                        config.output->play(play_starting_point, play_samples - frames_to_skip,
++                        int written = config.output->play(play_starting_point, play_samples - frames_to_skip,
                                              sample_type, starting_point_timestamp,
                                              starting_point_time);
 +#ifdef CONFIG_AIRPLAY_2
 +                        if (play_samples > frames_to_skip)
-+                          report_seek_output(packet_seek, &reported_seek);
++                          report_seek_output(packet_seek, &pending_seek, play_starting_point,
++                                           play_samples - frames_to_skip, written, conn->software_mute_enabled);
++#else
++                        (void)written;
 +#endif
                          conn->total_frames_sent_to_play += (play_samples - frames_to_skip);
 
 
-@@ -5142,6 +5168,9 @@
+@@ -5140,8 +5225,14 @@
+                 if (frame_to_local_time(inframe->timestamp, &should_be_time, conn) != 0)
+                   sample_type = play_samples_are_untimed; // we don't know when to play it
                  debug(3, "play frame %u.", inframe->timestamp);
-                 config.output->play(conn->outbuf, play_samples, sample_type, inframe->timestamp,
+-                config.output->play(conn->outbuf, play_samples, sample_type, inframe->timestamp,
++                int written = config.output->play(conn->outbuf, play_samples, sample_type, inframe->timestamp,
                                      should_be_time);
 +#ifdef CONFIG_AIRPLAY_2
-+                report_seek_output(packet_seek, &reported_seek);
++                report_seek_output(packet_seek, &pending_seek, conn->outbuf,
++                                   play_samples, written, conn->software_mute_enabled);
++#else
++                (void)written;
 +#endif
                  frames_played += play_samples;
                  conn->total_frames_sent_to_play += play_samples;
