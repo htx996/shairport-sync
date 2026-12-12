@@ -113,7 +113,7 @@
      if (ssrc != SSRC_NONE && !ssrc_is_recognised(ssrc))
        break;
      if (ssrc != SSRC_NONE && distance <= (int32_t)rate && distance >= 0) {
-@@ -86,6 +91,147 @@
+@@ -86,6 +91,152 @@
    return result;
  }
 
@@ -133,7 +133,7 @@
 +// the timeline. Try the regular queue lookahead first on every wakeup.
 +static int ap2_align_seek(rtsp_conn_info *conn, uint64_t request, uint32_t seq,
 +                          uint32_t timestamp, uint32_t ssrc, const ap2_seek_history *prior,
-+                          uint8_t *packet, ssize_t length, uint8_t *scratch) {
++                          int held, uint8_t *packet, ssize_t length, uint8_t *scratch) {
 +  uint32_t rate = conn->input_rate;
 +  if (!rate || !conn->session_key || length <= 36 || !ssrc_is_recognised(ssrc))
 +    return 0;
@@ -180,7 +180,9 @@
 +    }
 +    break;
 +  }
-+  int boundary = blocks == 0 || prior->markers >= (unsigned)blocks || old_tail || prefix;
++  // The first eligible block can arrive while paused with no earlier
++  // headers in the reader. Only trust the very block saved for this flush.
++  int boundary = held || blocks == 0 || prior->markers >= (unsigned)blocks || old_tail || prefix;
 +
 +  uint8_t nonce[12] = {0};
 +  memcpy(nonce + 4, packet + length - 8, 8);
@@ -229,9 +231,12 @@
 +  // A new anchor can refer to an earlier point in the song. Its age is
 +  // independent of the time since the request. Never pull a future start
 +  // forward, even if sequence and timestamp agree exactly.
-+  int timing_ok = (packet_match || playhead_match || epoch_reset) &&
-+                  (fresh || anchor_ahead >= -2000000000LL) &&
-+                  anchor_ahead <= 1000000000LL && ahead > (int32_t)rate * 2;
++  // Short waits only qualify for a proven epoch change with an already
++  // active clock. Ordinary buffering and same-epoch matches keep their gate.
++  int timing_ok = (epoch_reset && ahead > (int32_t)rate) ||
++                  ((packet_match || playhead_match) &&
++                   (fresh || anchor_ahead >= -2000000000LL) &&
++                   anchor_ahead <= 1000000000LL && ahead > (int32_t)rate * 2);
 +  int same_request = conn->ap2_play_enabled && !conn->ap2_immediate_flush_requested &&
 +                     request == conn->ap2_seek_requested_ns && !conn->ap2_seek_shift;
 +  if (same_request && (generation != conn->ap2_anchor_generation ||
@@ -247,21 +252,21 @@
 +  pthread_mutex_unlock(&conn->reference_time_mutex);
 +  pthread_mutex_unlock(&conn->flush_mutex);
 +  if (aligned > 0 && epoch_reset)
-+    debug(1, "AirPlay 2: new RTP timeline at block %u (seq delta %d, markers %u, prefix %d, old tail %d).",
-+          seq, blocks, prior->markers, prefix, old_tail);
++    debug(1, "AirPlay 2: new RTP timeline at block %u (seq delta %d, held %d, markers %u, prefix %d, old tail %d).",
++          seq, blocks, held, prior->markers, prefix, old_tail);
 +  if (aligned == 0)
 +    debug(1, "AirPlay 2: seek timing rejected (active %d, seq delta %d, RTP delta %d, "
 +          "target lead %.3f s, anchor lead %.3f s, fresh %d, markers %u, prefix %d, "
-+          "old tail %d, continuous %d).",
++          "old tail %d, continuous %d, held %d).",
 +          same_request, blocks, delta, (double)target_ahead / rate, anchor_ahead * 1e-9, fresh,
-+          prior->markers, prefix, old_tail, continues_run);
++          prior->markers, prefix, old_tail, continues_run, held);
 +  return aligned;
 +}
 +
  void addADTStoPacket(uint8_t *packet, int packetLen, int rate, int channel_configuration) {
    // https://stackoverflow.com/questions/18862715/how-to-generate-the-aac-adts-elementary-stream-with-android-mediacodec
    // with thanks!
-@@ -227,6 +373,7 @@
+@@ -227,6 +378,7 @@
    uint32_t payload_ssrc =
        SSRC_NONE; // this is the SSRC of the payload
    uint32_t previous_ssrc = SSRC_NONE;
@@ -269,18 +274,18 @@
 
    uint32_t seq_no =
        0; // audio packet number. Initialised to avoid a "possibly uninitialised" warning.
-@@ -256,6 +403,10 @@
+@@ -256,6 +408,10 @@
    int held_flush_endpoint = 0;
    int at_deferred_boundary = 0;
    uint64_t resume_at = 0;
-+  uint64_t seek_started = 0, seek_wait = 0;
++  uint64_t seek_started = 0, seek_wait = 0, seek_held_block = 0;
 +  int tried_alignment = 0;
 +  // A connection can start another reader without a new immediate flush.
 +  conn->ap2_packet_seek_ns = 0;
 
    int very_early_packets_signalled = 0;
    // double requested_lead_time = 0.0; // normal lead time minimum -- maybe  it should be about 0.1
-@@ -346,3 +497,11 @@
+@@ -346,3 +502,11 @@
 -            if (payload_ssrc != SSRC_NONE) // ignore intervening SSRC blocks
 +            if (payload_ssrc != SSRC_NONE) {
                previous_ssrc = payload_ssrc;
@@ -293,7 +298,7 @@
 +            if (seq_no != ((previous_seqno + 1) & 0x7fffff))
 +              prior[0].markers = 0;
              payload_ssrc = nctohl(&packet[8]);
-@@ -515,4 +674,11 @@
+@@ -515,8 +679,18 @@
            if (flush_finished != 0) {
 +            seek_started = conn->ap2_seek_requested_ns;
 +            if (seek_started)
@@ -304,40 +309,52 @@
 +            conn->ap2_packet_seek_ns = 0;
              // If the sender has not resumed yet, keep the first eligible
              // block rather than reading past it when the rate changes.
++            // A blocking read may have spanned a rate change during the drain.
++            play_enabled = conn->ap2_play_enabled;
              held_flush_endpoint = !play_enabled && !new_audio_block_needed &&
-@@ -697,6 +863,31 @@
-             if (blocks_read < resume_at) {
-               new_audio_block_needed = 1;
-               continue;
-+            }
-+            if (seek_started && !tried_alignment) {
-+              uint64_t now = get_absolute_time_in_ns();
-+              if (!seek_wait)
-+                seek_wait = now;
-+              // Allow the sender to finish replacing buffered data first.
-+              // A solitary matching endpoint can be the tail of the old
-+              // track. Require the following two blocks on the same run.
-+              if (now - seek_wait >= 150000000ULL &&
-+                  ap2_find_run(buffered_audio, timestamp, conn->input_rate, payload_ssrc, seq_no) == 1) {
-+                int result = ap2_align_seek(conn, seek_started, seq_no, timestamp,
-+                                            payload_ssrc, prior, packet, nread, m);
-+                if (result < 0) {
-+                  usleep(10000);
-+                  continue;
-+                }
-+                tried_alignment = 1;
-+                if (result > 0) {
-+                  debug(1, "AirPlay 2: aligned authenticated seek block %u, old lead %.3f s.",
-+                        seq_no, lead_time * 1E-9);
-+                  continue; // recalculate using the new mapping, keep the packet
-+                }
-+                debug(1, "AirPlay 2: waiting for sender timing at seek block %u, "
-+                      "timestamp %u, lead %.3f s.", seq_no, timestamp, lead_time * 1E-9);
-+              }
+                                   conn->ap2_immediate_flush_until_sequence_number != 0;
++            seek_held_block = held_flush_endpoint ? blocks_read : 0;
+             conn->ap2_immediate_flush_requested = 0;
+             ap2_immediate_flush_requested = 0;
+             // debug(1, "flushed to %u, requested %u.", seq_no,
+@@ -700,6 +874,36 @@
              }
            } else {
              resume_at = 0;
-@@ -860,11 +1051,22 @@
++          }
++
++          // Seek recovery must also run for one-to-two second leads. Do
++          // not change the normal lookahead or the decoder's buffer depth.
++          if (seek_started && !tried_alignment && lead_time > 1000000000LL &&
++              lead_time * 1E-9 > config.audio_decoded_buffer_desired_length + 0.1) {
++            uint64_t now = get_absolute_time_in_ns();
++            if (!seek_wait)
++              seek_wait = now;
++            // Allow the sender to finish replacing buffered data first.
++            // A solitary matching endpoint can be the tail of the old
++            // track. Require the following two blocks on the same run.
++            if (now - seek_wait >= 150000000ULL &&
++                ap2_find_run(buffered_audio, timestamp, conn->input_rate, payload_ssrc, seq_no) == 1) {
++              int result = ap2_align_seek(conn, seek_started, seq_no, timestamp,
++                                          payload_ssrc, prior, blocks_read == seek_held_block,
++                                          packet, nread, m);
++              if (result < 0) {
++                usleep(10000);
++                continue;
++              }
++              tried_alignment = 1;
++              if (result > 0) {
++                debug(1, "AirPlay 2: aligned authenticated seek block %u, old lead %.3f s.",
++                      seq_no, lead_time * 1E-9);
++                continue; // recalculate using the new mapping, keep the packet
++              }
++              debug(1, "AirPlay 2: waiting for sender timing at seek block %u, "
++                    "timestamp %u, lead %.3f s.", seq_no, timestamp, lead_time * 1E-9);
++            }
+           }
+           if ((play_enabled != 0) &&
+               (lead_time * 1E-9 < (config.audio_decoded_buffer_desired_length + 0.1))) {
+@@ -860,11 +1064,22 @@
                        }
                      }
                      if (skip_this_block == 0) {
