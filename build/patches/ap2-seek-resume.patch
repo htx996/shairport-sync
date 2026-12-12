@@ -1,0 +1,95 @@
+--- a/ap2_buffered_audio_processor.c
++++ b/ap2_buffered_audio_processor.c
+@@ -206,6 +206,7 @@
+   int packets_played_in_this_sequence = 0;
+
+   int play_enabled = 0;
++  int held_flush_endpoint = 0;
+
+   int very_early_packets_signalled = 0;
+   // double requested_lead_time = 0.0; // normal lead time minimum -- maybe  it should be about 0.1
+@@ -218,13 +219,19 @@
+
+   do {
+
+-    if ((play_enabled == 0) && (conn->ap2_play_enabled != 0)) {
++    // RTSP writes the rate under flush_mutex. Observe one transition per snapshot.
++    pthread_mutex_lock(&conn->flush_mutex);
++    int requested_play = conn->ap2_play_enabled;
++    pthread_mutex_unlock(&conn->flush_mutex);
++    if ((play_enabled == 0) && (requested_play != 0)) {
+       // play newly started
+       debug(2, "Play started.");
+-      new_audio_block_needed = 1;
++      if (!held_flush_endpoint)
++        new_audio_block_needed = 1;
++      held_flush_endpoint = 0;
+     }
+
+-    if ((play_enabled != 0) && (conn->ap2_play_enabled == 0)) {
++    if ((play_enabled != 0) && (requested_play == 0)) {
+       debug(2, "Play stopped.");
+ #ifdef CONFIG_METADATA
+       pthread_mutex_lock_and_cleanup_push(&conn->flush_mutex);
+@@ -238,7 +245,7 @@
+       reset_buffer(conn); // stop play ASAP
+     }
+
+-    play_enabled = conn->ap2_play_enabled;
++    play_enabled = requested_play;
+
+     // now, if get_next_block is non-zero, read a block. We may flush or use it
+
+@@ -394,11 +401,17 @@
+     }
+
+     if (finished == 0) {
++      int reset_for_seek = 0;
+       pthread_mutex_lock_and_cleanup_push(&conn->flush_mutex);
+       if (blocks_read != 0) {
+         if (conn->ap2_immediate_flush_requested != 0) {
+           int flush_finished = 0;
+           if (ap2_immediate_flush_requested == 0) {
++            // FLUSHBUFFERED and a new rate anchor may both arrive during a TCP
++            // read. The rate can already be back at 1 without a visible stop.
++            reset_for_seek = play_enabled && packets_played_in_this_sequence != 0;
++            play_enabled = conn->ap2_play_enabled;
++            held_flush_endpoint = 0;
+ #ifdef CONFIG_METADATA
+             reset_input_bitrate(conn);
+ #endif
+@@ -449,4 +462,8 @@
+           if (flush_finished != 0) {
++            // If the sender has not resumed yet, keep the first eligible
++            // block rather than reading past it when the rate changes.
++            held_flush_endpoint = !play_enabled && !new_audio_block_needed &&
++                                  conn->ap2_immediate_flush_until_sequence_number != 0;
+             conn->ap2_immediate_flush_requested = 0;
+             ap2_immediate_flush_requested = 0;
+             // debug(1, "flushed to %u, requested %u.", seq_no,
+@@ -541,9 +558,25 @@
+       }
+       pthread_cleanup_pop(1); // the mutex
+
++      // reset_buffer takes ab_mutex. Never call it under flush_mutex.
++      if (reset_for_seek) {
++        debug(1, "AirPlay 2: resetting buffered playback for immediate seek at block %u.", seq_no);
++        packets_played_in_this_sequence = 0;
++        very_early_packets_signalled = 0;
++#ifdef CONFIG_CONVOLUTION
++        convolver_clear_state();
++#endif
++        reset_buffer(conn);
++      }
++
+       // now, if the block is not invalidated by the flush code, see if we need
+       // to decode it and pass it to the player
+       if (new_audio_block_needed == 0) {
++        if (!play_enabled) {
++          // A paused or as-yet unread block has no usable presentation time.
++          usleep(20000);
++          continue;
++        }
+         // is there space in the player thread's buffer system?
+         // size_t player_buffer_occupancy = get_audio_buffer_occupancy(conn);
+         // debug(1,"player buffer size and occupancy: %u and %u", player_buffer_size,
