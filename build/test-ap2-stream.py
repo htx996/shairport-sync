@@ -82,6 +82,7 @@ static uint64_t largest_gap, last_put;
 static uint32_t expected_first_seq;
 static uint64_t first_due;
 static int trace_active, rotate_anchor;
+static unsigned stamped;
 static int stale_delivered;
 static uint64_t get_absolute_time_in_ns(void) { return now; }
 static int ptp_get_clock_info(uint64_t *id,uint64_t *sample,uint64_t *offset,
@@ -110,8 +111,8 @@ static void advance(unsigned us) {
     reset_ptp_anchor_info(active);
     set_ptp_anchor_info(active,1,base,now);
   }
-  if (now > (trace_active ? 35000000000ULL : 16000000000ULL)) {
-    fprintf(stderr,"playback blocked for six simulated seconds, delivered %u blocks\n",delivered);
+  if (now > (trace_active ? 200000000000ULL : 16000000000ULL)) {
+    fprintf(stderr,"playback exceeded simulation time limit, delivered %u blocks\n",delivered);
     exit(10);
   }
 }
@@ -149,7 +150,14 @@ static int put(uint32_t timestamp, uint32_t seq) {
   delivered++; last=timestamp;
   return 1024;
 }
-#define player_put_packet(ssrc,i,t,ptr,len,mute,gap,conn,seq) put(t,seq)
+static int put_audio(uint32_t ts, uint32_t seq, connection *c, int muted) {
+  if(trace_active && !muted && c->ap2_packet_seek_ns) {
+    assert(c->ap2_packet_seek_ns==c->ap2_seek_requested_ns);
+    stamped++;
+  }
+  return put(ts,seq);
+}
+#define player_put_packet(ssrc,i,t,ptr,len,mute,gap,conn,seq) put_audio(t,seq,conn,mute)
 """
 driver = r"""
 static void run(connection *conn, buffered_tcp_desc *buffered_audio) {
@@ -325,6 +333,55 @@ static void trace_test(uint32_t endpoint, uint32_t target, unsigned advance_by,
   pthread_mutex_destroy(&q.mutex); pthread_mutex_destroy(&c.reference_time_mutex);
   pthread_mutex_destroy(&c.flush_mutex); active=NULL; trace_active=0;
 }
+// FLUSHBUFFERED may describe the end of the old RTP timeline, while
+// the exact same sequence begins a new timestamp range. Keep the measured
+// timing offsets but use synthetic sequence numbers and timestamps in CI.
+enum restart { RESET_OK, OFFSET, OLD_CLOCK, SCHEDULED_RESET, STALE_REQUEST,
+               CONTINUATION, NO_TARGET, BAD_MAC, OUT_OF_RANGE };
+static void restart_test(uint32_t hz, uint32_t target, uint32_t start, double lead,
+                         unsigned enable_ms, unsigned arrival_ms, enum restart mode) {
+  rate=hz; trace_active=1; now=10000000000ULL;
+  delivered=stale_delivered=resets=second_seek=0;
+  stamped=0; bad_auth=mode==BAD_MAC;
+  largest_gap=last_put=first_delivery=first_due=0;
+  char ring[32768];
+  buffered_tcp_desc q={.buffer=ring,.buffer_max_size=sizeof ring,
+     .toq=ring+sizeof ring-105,.eoq=ring+sizeof ring-105,.mutex=PTHREAD_MUTEX_INITIALIZER};
+  expected_first_seq=0x7fffff;
+  connection c={.ap2_play_enabled=1,.input_rate=hz,.frames_per_packet=1024,
+     .session_key=&q,.flush_mutex=PTHREAD_MUTEX_INITIALIZER,.reference_time_mutex=PTHREAD_MUTEX_INITIALIZER,
+     .ap2_immediate_flush_requested=1,.ap2_seek_requested_ns=now,
+     .ap2_immediate_flush_until_sequence_number=expected_first_seq-(mode==OFFSET),
+     .ap2_seek_has_target=mode!=NO_TARGET,.ap2_immediate_flush_until_rtp_timestamp=target,
+     .airplay_stream_type=buffered_stream};
+  active=&c;
+  if(mode==STALE_REQUEST) c.ap2_seek_requested_ns-=3000000000ULL;
+  now+=(uint64_t)arrival_ms*1000000;
+  base=start-(uint32_t)(hz*(lead+(arrival_ms-enable_ms)*.001));
+  uint64_t anchor=10000000000ULL+(uint64_t)enable_ms*1000000;
+  if(mode==OLD_CLOCK) set_ptp_anchor_info(&c,1,base-10*hz,anchor-10000000000ULL);
+  else if(mode==SCHEDULED_RESET) set_ptp_anchor_info(&c,1,base+hz,anchor+1000000000ULL);
+  else set_ptp_anchor_info(&c,1,base,anchor);
+  // Supply old buffered audio up to (but excluding) the requested sequence.
+  if(mode!=OFFSET) enqueue(&q,expected_first_seq-1,(mode==CONTINUATION?start:target)-1024);
+  for(int i=0;i<150;i++) enqueue(&q,(expected_first_seq+i)&0x7fffff,start+i*1024);
+  run(&c,&q);
+  double wait=(first_delivery-c.ap2_seek_requested_ns)/1e6;
+  double due=(first_due-c.ap2_seek_requested_ns)/1e6;
+  assert(!c.ap2_packet_seek_ns && stamped==(mode==BAD_MAC ? 0 : 1));
+  if(mode==BAD_MAC) assert(!delivered && !c.ap2_seek_shift);
+  else {
+    assert(delivered==150 && largest_gap<50000000ULL);
+    if(mode==RESET_OK) {
+      printf("restart rate=%u lead=%.3f first=%.1fms due=%.1fms\n",hz,lead,wait,due);
+      fflush(stdout);
+      assert(wait<500 && due<800 && due>=wait+240 && c.ap2_seek_shift);
+    } else assert(wait>(lead-1)*1000 && !c.ap2_seek_shift);
+  }
+  bad_auth=trace_active=0; active=NULL;
+  pthread_mutex_destroy(&q.mutex); pthread_mutex_destroy(&c.reference_time_mutex);
+  pthread_mutex_destroy(&c.flush_mutex);
+}
 enum mode { FUTURE, LATE_FLUSH, SCHEDULED, BACKWARD, WRAPPED_FLUSH, CONTINUOUS };
 static void simulate(enum mode scenario, uint32_t hz) {
   resets=0; rate=hz; base=UINT32_MAX-12345; now=10000000000ULL;
@@ -385,6 +442,14 @@ int main(void) {
     for(int mode=WRONG_ENDPOINT;mode<=BAD_AUTH;mode++) seek_test(mode,hz,3.0);
   }
   for(unsigned hz=44100;hz<=48000;hz+=3900) {
+    restart_test(hz,3000000000U,1350000000U,6.594155,90,97,RESET_OK);
+    restart_test(hz,3700000000U,1075000000U,7.437594,81,101,RESET_OK);
+    restart_test(hz,1100000000U,544000000U,4.861804,85,104,RESET_OK);
+    for(int mode=OFFSET;mode<=BAD_MAC;mode++)
+      restart_test(hz,1100000000U,544000000U,4.861804,85,104,mode);
+    // A smaller mismatch or a start more than three minutes ahead must wait.
+    restart_test(hz,1100000000U,1100000000U-30*hz,4.861804,85,104,OUT_OF_RANGE);
+    restart_test(hz,1100000000U,544000000U,182.0,85,104,OUT_OF_RANGE);
     for(int kind=MARKERS;kind<=PAST_ANCHOR;kind++) {
       trace_test(5394371,2549485347U,2,hz,6.622135,118,kind);
       trace_test(953154,3952210943U,2,hz,8.090790,113,kind);
