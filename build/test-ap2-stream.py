@@ -88,7 +88,8 @@ static uint64_t second_at;
 static uint64_t largest_gap, last_put;
 static uint32_t expected_first_seq;
 static uint64_t first_due;
-static int trace_active, rotate_anchor;
+static int trace_active, rotate_anchor, replace_on_read;
+static uint64_t replacement_time;
 static unsigned stamped;
 static int stale_delivered;
 static uint64_t get_absolute_time_in_ns(void) { return now; }
@@ -132,6 +133,12 @@ static ssize_t read_mock(buffered_tcp_desc *q,void *dst,size_t count,size_t *lef
   for(size_t i=0;i<count;i++){
     ((char*)dst)[i]=*q->toq++;
     if(q->toq==q->buffer+q->buffer_max_size) q->toq=q->buffer;
+  }
+  // A new rate anchor can arrive during the read of the first usable
+  // audio, after earlier audio headers have already passed the flush point.
+  if(count>=12 && replace_on_read && (nctohl(dst)&0x7fffff)==expected_first_seq) {
+    replace_on_read=0;
+    set_ptp_anchor_info(active,1,base,replacement_time);
   }
   *left=q->buffer_occupancy-=count;
   return count;
@@ -377,8 +384,8 @@ static void trace_test(uint32_t endpoint, uint32_t target, unsigned advance_by,
 // FLUSHBUFFERED may describe the end of the old RTP timeline, while
 // audio at or just after the endpoint starts a new RTP range. Keep the measured
 // timing offsets but use synthetic sequence numbers and timestamps in CI.
-enum restart { RESET_OK, MARKER_RESET, DRAINED_RESET, OFFSET, OLD_CLOCK, SCHEDULED_RESET, STALE_REQUEST,
-               CONTINUATION, NO_TARGET, BAD_MAC, OUT_OF_RANGE };
+enum restart { RESET_OK, MARKER_RESET, DRAINED_RESET, LATE_RESET, MIXED_RESET, PRIMED_RESET, OFFSET, OLD_CLOCK, SCHEDULED_RESET, STALE_REQUEST,
+               CONTINUATION, NO_TARGET, BAD_MAC, OLD_AUDIO, OUT_OF_RANGE };
 static void restart_test(uint32_t hz, uint32_t target, uint32_t start, double lead,
                          unsigned enable_ms, unsigned arrival_ms, enum restart mode, unsigned offset) {
   rate=hz; trace_active=1; now=10000000000ULL;
@@ -401,14 +408,25 @@ static void restart_test(uint32_t hz, uint32_t target, uint32_t start, double le
   now+=(uint64_t)arrival_ms*1000000;
   base=start-(uint32_t)(hz*(lead+(arrival_ms-enable_ms)*.001));
   uint64_t anchor=10000000000ULL+(uint64_t)enable_ms*1000000;
-  if(mode==OLD_CLOCK) set_ptp_anchor_info(&c,1,base-10*hz,anchor-10000000000ULL);
+  int audio_prefix = mode==LATE_RESET || mode==PRIMED_RESET ||
+                     mode==MIXED_RESET || mode==OLD_AUDIO;
+  if(audio_prefix) {
+    replace_on_read=1;
+    replacement_time=anchor;
+    set_ptp_anchor_info(&c,1,start+hz,anchor);
+  } else if(mode==OLD_CLOCK) set_ptp_anchor_info(&c,1,base-10*hz,anchor-10000000000ULL);
   else if(mode==SCHEDULED_RESET) set_ptp_anchor_info(&c,1,base+hz,anchor+1000000000ULL);
   else set_ptp_anchor_info(&c,1,base,anchor);
   // Supply old buffered audio up to (but excluding) the requested sequence.
-  if(mode!=OFFSET && mode!=MARKER_RESET)
-    enqueue(&q,endpoint-1,(mode==CONTINUATION?start:target)-1024);
+  if(mode!=OFFSET && mode!=MARKER_RESET && mode!=MIXED_RESET)
+    enqueue(&q,endpoint-1,mode==OLD_AUDIO?start-(offset+1)*1024:
+            (mode==CONTINUATION?start:target)-1024);
   if(mode!=OFFSET && mode!=DRAINED_RESET) {
     for(unsigned j=0;j<offset;j++) {
+      if(audio_prefix && (mode!=MIXED_RESET || j)) {
+        enqueue(&q,(endpoint+j)&0x7fffff,start-(offset-j)*1024-(mode==LATE_RESET?hz:0));
+        continue;
+      }
       char *header=q.eoq;
       enqueue(&q,(endpoint+j)&0x7fffff,j?start-1024:target);
       for(int k=10;k<14;k++) ring[(header-ring+k)%sizeof ring]=0;
@@ -422,7 +440,8 @@ static void restart_test(uint32_t hz, uint32_t target, uint32_t start, double le
   if(mode==BAD_MAC) assert(!delivered && !c.ap2_seek_shift);
   else {
     assert(delivered==150 && largest_gap<50000000ULL);
-    if(mode<=DRAINED_RESET) {
+    assert(!replace_on_read);
+    if(mode<=PRIMED_RESET) {
       printf("restart rate=%u offset=%u lead=%.3f first=%.1fms due=%.1fms\n",hz,offset,lead,wait,due);
       fflush(stdout);
       assert(wait<500 && due<800 && due>=wait+240 && c.ap2_seek_shift);
@@ -498,7 +517,12 @@ int main(void) {
     restart_test(hz,1100000000U,544000000U,4.861804,85,104,RESET_OK,0);
     restart_test(hz,3980000000U,2186000000U,122.256812,113,130,MARKER_RESET,2);
     restart_test(hz,689000000U,1232000000U,123.463987,120,133,DRAINED_RESET,2);
+    restart_test(hz,1830000000U,312000000U,3.124046,78,95,LATE_RESET,1);
+    restart_test(hz,317000000U,3901000000U,4.354823,115,119,MIXED_RESET,2);
+    restart_test(hz,317000000U,3901000000U,4.354823,115,119,PRIMED_RESET,2);
+    restart_test(hz,3350000000U,3341949222U,2.877385,84,91,RESET_OK,0);
     for(unsigned offset=1;offset<=2;offset++) {
+      restart_test(hz,1100000000U,544000000U,4.861804,85,104,OLD_AUDIO,offset);
       restart_test(hz,3600000000U,3065000000U,5.064852,112,113,MARKER_RESET,offset);
       restart_test(hz,3080000000U,2093000000U,3.722156,154,171,DRAINED_RESET,offset);
       restart_test(hz,1100000000U,544000000U,4.861804,85,104,OFFSET,offset);
@@ -508,6 +532,7 @@ int main(void) {
         restart_test(hz,1100000000U,544000000U,4.861804,85,104,mode,offset);
     restart_test(hz,1100000000U,544000000U,4.861804,85,104,OUT_OF_RANGE,3);
     // A smaller mismatch or a start more than three minutes ahead must wait.
+    restart_test(hz,1100000000U,1100000000U-60*hz,4.861804,85,104,OUT_OF_RANGE,0);
     restart_test(hz,1100000000U,1100000000U-30*hz,4.861804,85,104,OUT_OF_RANGE,0);
     restart_test(hz,1100000000U,544000000U,182.0,85,104,OUT_OF_RANGE,0);
     for(int kind=MARKERS;kind<=PAST_ANCHOR;kind++) {
