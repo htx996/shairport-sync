@@ -7,6 +7,10 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      publish_seek_fix:
+        description: Promote PR 5 receiver only from run 48933394922
+        type: boolean
+        default: false
       publish:
         description: Publish the tested stable images (main or release tag)
         type: boolean
@@ -34,7 +38,7 @@ permissions:
 jobs:
   test:
     name: WebUI and compose tests
-    if: github.event_name != 'workflow_dispatch' || (!inputs.promote_homekit_latest && !inputs.sync_panel_version)
+    if: github.event_name != 'workflow_dispatch' || (!inputs.promote_homekit_latest && !inputs.sync_panel_version && !inputs.publish_seek_fix)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -301,3 +305,72 @@ jobs:
           done
           test "$(digest "$release")" = "$(digest "$PANEL:latest")"
           printf 'Panel version `%s` published as `%s:latest`\n' "$RECEIVER_VERSION" "$PANEL" >> "$GITHUB_STEP_SUMMARY"
+
+  release-seek-fix:
+    name: Publish verified AirPlay 2 seek fix
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.publish_seek_fix &&
+      github.repository == 'htx996/shairport-sync' && github.ref == 'refs/heads/release/seek-fix-e40ebf9c'
+    runs-on: ubuntu-latest
+    concurrency: dockerhub-airplay-latest
+    permissions:
+      actions: read
+      contents: read
+    env:
+      RECEIVER: docker.io/hanfu1997/airplay
+      RELEASE_TAG: seek-fix-e40ebf9c
+      OLD_RECEIVER: sha256:939532e984fa0bee042a951bebd411fd27efe3b9cfca33a37eb779d9cfdb2736
+      TESTED_ID: sha256:8f106ea3c628804d16de1c88645028d458797a0079ac8e0983fec98cc2a7d966
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - name: Verify source, CI result and artifact checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          root="repos/$GITHUB_REPOSITORY/actions"
+          gh api "$root/runs/48933394922" | jq -e '
+            .head_sha == "e40ebf9c54a333948d6feb4cbb745ba4eec3a1c2" and
+            .head_repository.full_name == "htx996/shairport-sync" and
+            .event == "pull_request" and .conclusion == "success"'
+          gh api "$root/artifacts/16599636293/zip" > tested.zip
+          echo 'd351f35693d462bb590beee7f6a90037752177ba33f5d78d876887855492f3f1  tested.zip' | sha256sum -c -
+          unzip -p tested.zip experimental-images.tar.gz | docker load
+          test "$(docker image inspect --format '{{index .Config.Labels "io.htx996.live-eq"}}' airplay-ci:experimental)" = 1
+          test "$(docker image inspect -f '{{.Os}}/{{.Architecture}}' airplay-ci:experimental)" = linux/amd64
+          test "$(docker image inspect -f '{{.Id}}' airplay-ci:experimental)" = "$TESTED_ID"
+
+      - name: Verify rollback, push fixed receiver tag and promote its digest
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "${DOCKERHUB_TOKEN:?}" | docker login --username "${DOCKERHUB_USERNAME:?}" --password-stdin
+          digest() {
+            docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$1"
+          }
+          promote() {
+            docker buildx imagetools create --prefer-index=false -t "$1:latest" "$1@$2"
+            test "$(digest "$1:latest")" = "$2"
+          }
+          test "$(digest "$RECEIVER:live-eq-28fe6856")" = "$OLD_RECEIVER"
+          ref="$RECEIVER:$RELEASE_TAG"
+          if ! docker buildx imagetools inspect "$ref" > /dev/null 2>inspect.err; then
+            grep -Eiq 'not found|manifest unknown' inspect.err || { cat inspect.err; exit 1; }
+            docker tag airplay-ci:experimental "$ref"
+            docker push "$ref"
+          fi
+          candidate=$(digest "$ref")
+          [[ "$candidate" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker pull --platform linux/amd64 "$RECEIVER@$candidate"
+          test "$(docker image inspect -f '{{.Id}}' "$RECEIVER@$candidate")" = "$TESTED_ID"
+          current=$(digest "$RECEIVER:latest")
+          if [[ "$current" != "$candidate" ]]; then
+            test "$current" = "$OLD_RECEIVER"
+            promote "$RECEIVER" "$candidate"
+          fi
+          test "$(digest "$RECEIVER:latest")" = "$candidate"
+          test "$(digest "$ref")" = "$candidate"
+          test "$(digest "$RECEIVER:live-eq-28fe6856")" = "$OLD_RECEIVER"
+          echo "$ref and $RECEIVER:latest verified at $candidate" | tee -a "$GITHUB_STEP_SUMMARY"
