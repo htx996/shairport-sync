@@ -1,0 +1,49 @@
+--- a/player.c
++++ b/player.c
+@@ -111,6 +111,7 @@
+ #endif
+
+ #include "loudness.h"
++#include "live-eq.h"
+
+ #include "activity_monitor.h"
+
+@@ -3806,6 +3807,12 @@
+
+   pthread_cleanup_push(player_thread_cleanup_handler, arg); // undo what's been done so far
+
++  eq_stream live_eq = {0};
++  eq_reader live_reader = {0};
++  if (eq_start(&live_reader))
++    warn("Unable to start live EQ, using original audio.");
++  pthread_cleanup_push(eq_stop, &live_reader);
++
+   // stop looking elsewhere for DACP stuff
+   int oldState;
+   pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &oldState);
+@@ -4092,6 +4099,17 @@
+             }
+
+             inbuflength = (inframe->length) * conn->output_sample_ratio;
++
++            if (conn->input_num_channels == 2 &&
++                CHANNELS_FROM_ENCODED_FORMAT(config.current_output_configuration) == 2) {
++              if (conn->first_packet_timestamp == inframe->timestamp)
++                live_eq.rate = 0;
++              eq_process(&live_eq, __atomic_load_n(&live_reader.snapshot, __ATOMIC_RELAXED),
++                         (int32_t *)conn->tbuf, inbuflength,
++                         RATE_FROM_ENCODED_FORMAT(config.current_output_configuration));
++            } else {
++              live_eq.rate = 0;
++            }
+
+             // We have a frame of data. We need to see if we want to add or remove a frame from
+             // it to keep in sync. So we calculate the timing error for the first frame in the
+@@ -5179,6 +5197,7 @@
+   }
+
+   debug(1, "\"Normal\" player thread exist will never happen.");
++  pthread_cleanup_pop(1); // stop live EQ reader before releasing the player
+   pthread_cleanup_pop(1); // pop the cleanup handler
+                           //  debug(1, "This should never be called either.");
+                           //  pthread_cleanup_pop(1); // pop the initial cleanup handler

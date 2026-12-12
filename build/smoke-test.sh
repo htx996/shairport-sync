@@ -215,3 +215,23 @@ assert state["settings"]["model"] == "AirPort10,115"
 assert state["settings"]["audio_device"] == "default"
 assert state["version"] == os.environ["EXPECTED_VERSION"]
 '
+
+echo "Check live EQ writes are visible to the receiver without a restart"
+test "$(docker inspect -f '{{index .Config.Labels "io.htx996.live-eq"}}' "$receiver")" = 1
+before_eq=$(docker inspect -f '{{.State.StartedAt}}' "$receiver")
+docker exec "$panel" python -c '
+import base64, json
+from urllib.request import Request, urlopen
+headers = {"Authorization": "Basic " + base64.b64encode(b"admin:ci-panel-pass").decode(),
+           "Content-Type": "application/json"}
+url = "http://127.0.0.1:8099/api/live-eq"
+body = {"enabled": True, "gains": [4, 2.5, -1, 0, 0, 0.5, 0]}
+with urlopen(Request(url, headers=headers, data=json.dumps(body).encode()), timeout=3) as response:
+    assert json.load(response) == body
+with urlopen(Request(url, headers=headers), timeout=5) as response:
+    assert json.load(response)["gains"] == body["gains"]
+'
+test "$(docker exec "$receiver" cat /config/live-eq.v1)" = "EQ1 1 8 5 -2 0 0 1 0"
+test "$(docker inspect -f '{{.State.StartedAt}}' "$receiver")" = "$before_eq"
+cmp config/shairport-sync.conf "$test_dir/config/shairport-sync.conf"
+cmp data/settings.json "$test_dir/data/settings.json"

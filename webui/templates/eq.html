@@ -1,0 +1,43 @@
+<dialog class="advanced-dialog liquid" id="eqDialog" aria-labelledby="eqTitle">
+  <div class="advanced-dialog-content">
+    <div class="advanced-dialog-head">
+      <h3 id="eqTitle">实时调音</h3>
+      <button class="advanced-dialog-close" type="button" id="eqClose" aria-label="关闭调音窗口">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+    <p id="eqSupport" class="note" role="status">正在检查接收端…</p>
+    <fieldset id="eqControls" disabled>
+      <label class="eq-power">
+        <span id="eqName">原声</span>
+        <span class="switch">
+          <input type="checkbox" id="eqOn" aria-label="启用均衡器">
+          <span class="switch-track"></span>
+        </span>
+      </label>
+      <div id="eqGraph" aria-hidden="true">
+        <svg viewBox="0 0 300 72" preserveAspectRatio="none">
+          <defs><linearGradient id="eqTint" x1="0" x2="0" y1="0" y2="1">
+            <stop stop-color="currentColor" stop-opacity=".32"/>
+            <stop offset="1" stop-color="currentColor" stop-opacity="0"/>
+          </linearGradient></defs>
+          <path d="M6 36H294" stroke="var(--tertiary)" stroke-dasharray="3 3"/>
+          <path id="eqArea" fill="url(#eqTint)"/>
+          <path id="eqLine" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+          <g id="eqDots" fill="var(--bg)" stroke="currentColor" stroke-width="1.6"></g>
+        </svg>
+        <div><span>低频</span><span>中频</span><span>高频</span></div>
+      </div>
+      <div id="eqPresets" role="group" aria-label="音效预设"></div>
+      <div id="eqBands"></div>
+      <div class="eq-actions">
+        <button type="button" id="eqRecall">我的预设</button>
+        <button type="button" id="eqStore">保存为我的预设</button>
+      </div>
+    </fieldset>
+    <div class="eq-footer">
+      <span id="eqStatus" role="status"></span>
+      <button type="button" id="eqRetry" hidden>重试</button>
+    </div>
+  </div>
+</dialog>

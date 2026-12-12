@@ -335,3 +335,36 @@ def test_non_object_json_cannot_overwrite_settings(monkeypatch):
     with app_module.app.test_client() as client:
         assert client.post("/api/save", json=[]).status_code == 400
         assert client.post("/api/save", json=["bad"]).status_code == 400
+
+
+def test_live_eq_is_independent_of_config_and_has_separate_favorite(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_module, "CONFIG_DIR", tmp_path / "config")
+    monkeypatch.setattr(app_module, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(app_module, "live_eq_supported", lambda: True)
+    client = app_module.app.test_client()
+    assert client.get("/api/live-eq").json == {
+        "enabled": False, "gains": [0] * 7, "favorite": None, "supported": True
+    }
+    gains = [1.5, 0, -1, 2, -3, 12, -12]
+    body = {"enabled": True, "gains": gains}
+    assert client.post("/api/live-eq", json=body).json == body
+    path = tmp_path / "config" / "live-eq.v1"
+    assert list(path.parent.iterdir()) == [path]
+    assert path.read_bytes() == b"EQ1 1 3 0 -2 4 -6 24 -24\n"
+    assert client.post("/api/live-eq/favorite", json=body).status_code == 200
+    assert client.post("/api/live-eq", json={"enabled": False, "gains": [0] * 7}).status_code == 200
+    state = client.get("/api/live-eq").json
+    assert not state["enabled"] and state["gains"] == [0] * 7 and state["favorite"] == gains
+    path.write_bytes(b"bad input")
+    assert not client.get("/api/live-eq").json["enabled"]
+
+
+def test_live_eq_rejects_bad_requests(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_module, "CONFIG_DIR", tmp_path)
+    client = app_module.app.test_client()
+    for value in [0.1, 12.5, -13, True, "bad", None, float("nan"), float("inf")]:
+        body = {"enabled": True, "gains": [value] + [0] * 6}
+        assert client.post("/api/live-eq", json=body).status_code == 400
+    assert client.post("/api/live-eq", json={"enabled": True, "gains": [0]}).status_code == 400
+    assert client.post("/api/live-eq", json={}, headers={"Origin": "http://other"}).status_code == 403
+    assert not list(tmp_path.iterdir())
