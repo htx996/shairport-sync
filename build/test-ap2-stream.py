@@ -79,10 +79,16 @@ static int second_seek, bad_auth;
 static uint32_t second_target;
 static uint64_t second_at;
 static uint64_t largest_gap, last_put;
+static uint32_t expected_first_seq;
+static uint64_t first_due;
+static int trace_active, rotate_anchor;
 static int stale_delivered;
 static uint64_t get_absolute_time_in_ns(void) { return now; }
 static int ptp_get_clock_info(uint64_t *id,uint64_t *sample,uint64_t *offset,
                               int64_t *change,uint64_t *master) {
+  // Simulate an update during the final clock read, while the RTP lock is held.
+  if(rotate_anchor && active && now-active->ap2_seek_requested_ns>260000000ULL &&
+     !--rotate_anchor) active->ap2_anchor_generation++;
   *id=1;
   if(sample) *sample=now;
   if(offset) *offset=0;
@@ -104,7 +110,7 @@ static void advance(unsigned us) {
     reset_ptp_anchor_info(active);
     set_ptp_anchor_info(active,1,base,now);
   }
-  if (now > 16000000000ULL) {
+  if (now > (trace_active ? 35000000000ULL : 16000000000ULL)) {
     fprintf(stderr,"playback blocked for six simulated seconds, delivered %u blocks\n",delivered);
     exit(10);
   }
@@ -125,8 +131,15 @@ static ssize_t read_mock(buffered_tcp_desc *q,void *dst,size_t count,size_t *lef
 #define read_sized_block read_mock
 #define crypto_aead_chacha20poly1305_ietf_decrypt(dest,len,...) ((*(len)=100),bad_auth ? -1 : 0)
 static int put(uint32_t timestamp, uint32_t seq) {
-  if(seq==90) return 1024; // last packet of previous track
-  if(seq<100) stale_delivered++;
+  if(trace_active) {
+    if(!delivered) {
+      assert(seq==expected_first_seq);
+      assert(frame_to_local_time(timestamp,&first_due,active)==0);
+    }
+  } else {
+    if(seq==90) return 1024; // last packet of previous track
+    if(seq<100) stale_delivered++;
+  }
   if(!delivered) first_delivery=now;
   else {
     assert(timestamp-last==1024);
@@ -256,6 +269,62 @@ static void seek_test(int mode, uint32_t hz, double lead) {
   pthread_mutex_destroy(&q.mutex); pthread_mutex_destroy(&c.reference_time_mutex);
   pthread_mutex_destroy(&c.flush_mutex); active=NULL;
 }
+// Reproduce endpoint / first-audio sequence offsets observed after FLUSHBUFFERED.
+// Packet timestamps were not logged. Exercise both marker and audio spacing,
+// plus a target close to the clock rather than to the queued stream.
+enum trace_type { MARKERS, AUDIO, CLOCK_TARGET, PAST_ANCHOR, RENEWED,
+                  WRONG_TS, TOO_FAR, SCHEDULED_START, MISSING_TARGET };
+static void trace_test(uint32_t endpoint, uint32_t target, unsigned advance_by,
+                       uint32_t hz, double lead, unsigned enable_ms, enum trace_type kind) {
+  rate=hz; trace_active=1;
+  now=10000000000ULL;
+  delivered=stale_delivered=resets=second_seek=bad_auth=0;
+  largest_gap=last_put=first_delivery=first_due=0;
+  char ring[32768];
+  buffered_tcp_desc q={.buffer=ring,.buffer_max_size=sizeof ring,
+     .toq=ring+sizeof ring-105,.eoq=ring+sizeof ring-105,.mutex=PTHREAD_MUTEX_INITIALIZER};
+  connection c={.ap2_play_enabled=1,.input_rate=hz,.frames_per_packet=1024,
+     .session_key=&q,.flush_mutex=PTHREAD_MUTEX_INITIALIZER,.reference_time_mutex=PTHREAD_MUTEX_INITIALIZER,
+     .ap2_immediate_flush_requested=1,.ap2_seek_requested_ns=now,
+     .ap2_immediate_flush_until_sequence_number=endpoint,.ap2_seek_has_target=1,
+     .ap2_immediate_flush_until_rtp_timestamp=target,.airplay_stream_type=buffered_stream};
+  active=&c;
+  expected_first_seq=(endpoint+advance_by)&0x7fffff;
+  if(kind==MISSING_TARGET) c.ap2_seek_has_target=0;
+  if(kind==RENEWED) rotate_anchor=3; // presentation time, queue scan, alignment
+  uint32_t start=target+(kind==AUDIO?advance_by*1024:0);
+  if(kind==CLOCK_TARGET) start=target+(uint32_t)(lead*hz);
+  if(kind==WRONG_TS) start=target+4*hz;
+  base=start-(uint32_t)(lead*hz);
+  now+=(uint64_t)enable_ms*1000000;
+  if(kind==PAST_ANCHOR) set_ptp_anchor_info(&c,1,base-10*hz,now-10000000000ULL);
+  else if(kind==SCHEDULED_START) set_ptp_anchor_info(&c,1,start,now+(uint64_t)(lead*1e9));
+  else set_ptp_anchor_info(&c,1,base,now);
+  if(kind==MARKERS) {
+    for(unsigned i=0;i<advance_by;i++){
+      char *header=q.eoq;
+      enqueue(&q,(endpoint+i)&0x7fffff,target);
+      // A control block advances the sequence without supplying playable audio.
+      for(int j=10;j<14;j++) ring[(header-ring+j)%sizeof ring]=0;
+    }
+  }
+  for(int i=0;i<150;i++) enqueue(&q,(expected_first_seq+i)&0x7fffff,start+i*1024);
+  run(&c,&q);
+  assert(delivered==150 && largest_gap<50000000ULL && now-first_delivery>2500000000ULL);
+  double wait=(first_delivery-c.ap2_seek_requested_ns)/1e6;
+  double due=(first_due-c.ap2_seek_requested_ns)/1e6;
+  printf("trace kind=%d endpoint=%u first=%u lead=%.3f rate=%u decode=%.1fms due=%.1fms\n",
+         kind,endpoint,expected_first_seq,lead,hz,wait,due);
+  fflush(stdout);
+  if(kind<=RENEWED) {
+    assert(!rotate_anchor);
+    assert(wait<500 && due<800 && due>=wait+240 && c.ap2_seek_shift!=0);
+  } else {
+    assert(wait>2000 && !c.ap2_seek_shift);
+  }
+  pthread_mutex_destroy(&q.mutex); pthread_mutex_destroy(&c.reference_time_mutex);
+  pthread_mutex_destroy(&c.flush_mutex); active=NULL; trace_active=0;
+}
 enum mode { FUTURE, LATE_FLUSH, SCHEDULED, BACKWARD, WRAPPED_FLUSH, CONTINUOUS };
 static void simulate(enum mode scenario, uint32_t hz) {
   resets=0; rate=hz; base=UINT32_MAX-12345; now=10000000000ULL;
@@ -314,6 +383,20 @@ int main(void) {
     for(int mode=SINGLE;mode<=DELAYED;mode++)
       for(unsigned i=0;i<sizeof leads/sizeof *leads;i++) seek_test(mode,hz,leads[i]);
     for(int mode=WRONG_ENDPOINT;mode<=BAD_AUTH;mode++) seek_test(mode,hz,3.0);
+  }
+  for(unsigned hz=44100;hz<=48000;hz+=3900) {
+    for(int kind=MARKERS;kind<=PAST_ANCHOR;kind++) {
+      trace_test(5394371,2549485347U,2,hz,6.622135,118,kind);
+      trace_test(953154,3952210943U,2,hz,8.090790,113,kind);
+      trace_test(620179,1882980613U,2,hz,142.828961,205,kind);
+      trace_test(959485,2158694152U,0,hz,18.187013,65,kind);
+      trace_test(0x7fffff,UINT32_MAX-500,2,hz,8.090790,113,kind);
+    }
+    trace_test(953154,3952210943U,2,hz,8.090790,113,RENEWED);
+    trace_test(100,90000,2,hz,8.090790,113,MISSING_TARGET);
+    trace_test(100,90000,2,hz,8.090790,113,WRONG_TS);
+    trace_test(100,90000,3,hz,8.090790,113,TOO_FAR);
+    trace_test(100,90000,2,hz,8.090790,113,SCHEDULED_START);
   }
   puts("AP2 sustained playback simulations passed");
 }
