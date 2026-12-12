@@ -15,6 +15,10 @@ on:
         description: Publish the tested HomeKit receiver with a versioned tag
         type: boolean
         default: false
+      publish_xrun:
+        description: Publish the tested ALSA XRUN receiver to airplay:latest
+        type: boolean
+        default: false
       promote_homekit_latest:
         description: Promote the tested homekit-5f9cdc3f image to airplay:latest
         type: boolean
@@ -49,7 +53,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        channel: ${{ fromJSON(github.event_name == 'pull_request' && '["stable","experimental"]' || (github.event_name == 'workflow_dispatch' && inputs.publish_homekit && '["experimental"]') || '["stable"]') }}
+        channel: ${{ fromJSON(github.event_name == 'pull_request' && '["stable","experimental"]' || (github.event_name == 'workflow_dispatch' && (inputs.publish_homekit || inputs.publish_xrun) && '["experimental"]') || '["stable"]') }}
     env:
       CHANNEL: ${{ matrix.channel }}
     steps:
@@ -109,7 +113,7 @@ jobs:
         env:
           UPSTREAM_VERSION: ${{ steps.upstream.outputs.version }}
           CHECK_HOME_CONTROL_EXPERIMENT: ${{ matrix.channel == 'experimental' && '1' || '0' }}
-          LEGACY_RECEIVER: ${{ (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.publish_homekit)) && 'hanfu1997/airplay@sha256:fae1cb04c8ed416f1eedcb480f748e34d71fbcc396f5ba8da2bebeec378db569' || '' }}
+          LEGACY_RECEIVER: ${{ (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && (inputs.publish_homekit || inputs.publish_xrun))) && 'hanfu1997/airplay@sha256:fae1cb04c8ed416f1eedcb480f748e34d71fbcc396f5ba8da2bebeec378db569' || '' }}
         run: bash build/smoke-test.sh "airplay-ci:$CHANNEL" "airplay-panel-ci:$CHANNEL" "$UPSTREAM_VERSION"
 
       - name: Export test images
@@ -130,8 +134,10 @@ jobs:
           (matrix.channel == 'stable' &&
            (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)) &&
            (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) ||
-          (matrix.channel == 'experimental' && github.event_name == 'workflow_dispatch' && inputs.publish_homekit)
+          (matrix.channel == 'experimental' && github.event_name == 'workflow_dispatch' &&
+           (inputs.publish_homekit || (inputs.publish_xrun && github.ref == 'refs/heads/fix/alsa-xrun-recovery')))
         env:
+          PUBLISH_XRUN: ${{ inputs.publish_xrun && github.ref == 'refs/heads/fix/alsa-xrun-recovery' }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
           DOCKERHUB_NAMESPACE: ${{ secrets.DOCKERHUB_NAMESPACE }}
@@ -143,6 +149,28 @@ jobs:
           fi
           namespace="${DOCKERHUB_NAMESPACE:-$DOCKERHUB_USERNAME}"
           printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+          if [[ "$PUBLISH_XRUN" == true ]]; then
+            receiver="docker.io/hanfu1997/airplay"
+            previous=sha256:9b4147431ee8c07e96b088c583520ab12446548d27332c684056386a27d8cd3e
+            release="$receiver:alsa-xrun-${GITHUB_SHA:0:8}"
+            digest() {
+              docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$1"
+            }
+            test "$(digest "$receiver:homekit-5f9cdc3f")" = "$previous"
+            docker tag airplay-ci:experimental "$release"
+            docker push "$release"
+            candidate=$(digest "$release")
+            [[ "$candidate" == sha256:* ]]
+            current=$(digest "$receiver:latest")
+            if [[ "$current" != "$candidate" ]]; then
+              test "$current" = "$previous"
+              docker buildx imagetools create --prefer-index=false --tag "$receiver:latest" "$receiver@$candidate"
+            fi
+            test "$(digest "$receiver:latest")" = "$candidate"
+            printf 'Published `%s` and `%s:latest`; rollback `%s:homekit-5f9cdc3f`\n' \
+              "$release" "$receiver" "$receiver" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           if [[ "$CHANNEL" == experimental ]]; then
             image="$namespace/airplay:homekit-${GITHUB_SHA:0:8}"
             docker tag airplay-ci:experimental "$image"

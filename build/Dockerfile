@@ -60,11 +60,14 @@ RUN set -eux; \
 COPY build/patch-model.py build/nas-device-id.h /src/
 COPY build/patches/601ec0d-apple-home-psi.patch /src/
 COPY build/patches/2181-homekit-control.patch build/test-homekit-identity.c /src/
+COPY build/patches/alsa-recover-xrun-before-write.patch build/test-alsa-xrun.py /src/
 
 RUN set -eux; \
     git clone https://github.com/mikebrady/shairport-sync.git; \
     cd shairport-sync; \
     git checkout "$SHAIRPORT_SYNC_REF"; \
+    git apply /src/alsa-recover-xrun-before-write.patch; \
+    python3 /src/test-alsa-xrun.py audio_alsa.c; \
     if [ "$APPLE_HOME_PSI_UPPERCASE" = 1 ]; then \
       git apply /src/601ec0d-apple-home-psi.patch; \
     fi; \
