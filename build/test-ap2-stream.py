@@ -10,6 +10,9 @@ source = (root / "ap2_buffered_audio_processor.c").read_text()
 helpers = source[source.index('#include <stdint.h>') + len('#include <stdint.h>'):source.index('void addADTStoPacket')]
 loop = source[source.index('  unsigned char *payload_pointer = NULL;'):source.index('  } while (finished == 0);')]
 
+rtp = (root / "rtp.c").read_text()
+clock = rtp[rtp.index("static const int64_t ap2_reference_rebasing_threshold_seconds"):
+            rtp.index("void rtp_ap2_control_handler_cleanup_handler(")]
 player = (root / "player.c").read_text()
 start = player.index('        if (resync_requested != 0) {', player.index('static abuf_t *buffer_get_frame('))
 resync = player[start:player.index('        if (conn->ab_synced) {', start)]
@@ -32,10 +35,11 @@ stub = r"""
 #define SSRC_NONE 0
 #define AAC_48000_F24_5P1 2
 #define AAC_48000_F24_7P1 3
-#define clock_ok 0
-#define get_ptp_anchor_local_time_info(...) 1
-#define have_ptp_timing_information(c) 1
-#define note_ptp_rtp_timestamp(c,t) ((void)0)
+#define warn(...) ((void)0)
+enum { ap_2=2, buffered_stream=3 };
+typedef enum { clock_ok,clock_not_ready,clock_service_unavailable,clock_access_error,
+  clock_data_unavailable,clock_no_master,clock_no_anchor_info,clock_version_mismatch,
+  clock_not_synchronised,clock_not_valid } clock_status_t;
 #define ssrc_is_recognised(x) ((x)==1)
 #define ssrc_is_aac(x) 1
 #define get_ssrc_block_length(x) 1024
@@ -43,9 +47,11 @@ stub = r"""
 #define prepare_decoding_chain(...) ((void)0)
 static int resets;
 #define reset_buffer(c) (++resets)
-#define pthread_mutex_lock_and_cleanup_push(m) { pthread_mutex_lock(m);
+#undef pthread_cleanup_push
+#define pthread_cleanup_push(f,m) { pthread_mutex_t *cleanup=(m);
+#define pthread_mutex_lock_and_cleanup_push(m) { pthread_mutex_lock(m); pthread_mutex_t *cleanup=(m);
 #undef pthread_cleanup_pop
-#define pthread_cleanup_pop(x) pthread_mutex_unlock(&conn->flush_mutex); }
+#define pthread_cleanup_pop(x) pthread_mutex_unlock(cleanup); }
 typedef struct {
   int ap2_play_enabled, ap2_immediate_flush_requested;
   uint32_t ap2_immediate_flush_until_sequence_number;
@@ -54,29 +60,56 @@ typedef struct {
   uint32_t input_rate,frames_per_packet;
   ssize_t ap2_audio_buffer_minimum_size;
   void *session_key;
-  pthread_mutex_t flush_mutex;
+  uint64_t ap2_anchor_generation, ap2_seek_requested_ns, ap2_packet_seek_ns, last_anchor_local_time;
+  uint32_t ap2_immediate_flush_until_rtp_timestamp, ap2_seek_shift;
+  int ap2_seek_has_target, anchor_remote_info_is_valid;
+  uint64_t anchor_clock, anchor_time, last_anchor_validity_start_time, anchor_rtptime_extended;
+  uint64_t last_anchor_rtptime_extended, rtp_timestamp_extension_reference;
+  uint32_t anchor_rtptime, last_anchor_rtptime;
+  int airplay_stream_type, rtp_timestamp_extension_reference_is_valid;
+  clock_status_t clock_status;
+  pthread_mutex_t flush_mutex, reference_time_mutex;
 } connection;
-static struct { double audio_decoded_buffer_desired_length; } config = {0.75};
+typedef connection rtsp_conn_info;
+static struct { double audio_decoded_buffer_desired_length, audio_backend_latency_offset; } config = {0.75};
 static uint64_t now, first_delivery;
 static uint32_t base, rate, delivered, last;
+static connection *active;
+static int second_seek, bad_auth;
+static uint32_t second_target;
+static uint64_t second_at;
+static uint64_t largest_gap, last_put;
 static int stale_delivered;
 static uint64_t get_absolute_time_in_ns(void) { return now; }
+static int ptp_get_clock_info(uint64_t *id,uint64_t *sample,uint64_t *offset,
+                              int64_t *change,uint64_t *master) {
+  *id=1;
+  if(sample) *sample=now;
+  if(offset) *offset=0;
+  if(change) *change=0;
+  if(master) *master=0;
+  return clock_ok;
+}
+/* PTP */
+#define frame_to_local_time frame_to_ptp_local_time
+#define local_time_to_frame local_ptp_time_to_frame
 static void advance(unsigned us) {
   now += (uint64_t)us*1000;
+  if(second_seek && now>=second_at) {
+    second_seek=0;
+    active->ap2_seek_requested_ns=now;
+    active->ap2_immediate_flush_requested=1;
+    active->ap2_immediate_flush_until_sequence_number=100;
+    active->ap2_immediate_flush_until_rtp_timestamp=second_target;
+    reset_ptp_anchor_info(active);
+    set_ptp_anchor_info(active,1,base,now);
+  }
   if (now > 16000000000ULL) {
     fprintf(stderr,"playback blocked for six simulated seconds, delivered %u blocks\n",delivered);
     exit(10);
   }
 }
 #define usleep advance
-static int frame_to_local_time(uint32_t t,uint64_t *out,connection *c) {
-  *out = 10000000000ULL + (int64_t)(int32_t)(t-base)*1000000000/c->input_rate;
-  return 0;
-}
-static int local_time_to_frame(uint64_t t,uint32_t *out,connection *c) {
-  *out = base + (t-10000000000ULL)*c->input_rate/1000000000;
-  return 0;
-}
 static uint32_t nctohl(const void *src) {
   uint32_t val; memcpy(&val,src,4); return ntohl(val);
 }
@@ -90,12 +123,16 @@ static ssize_t read_mock(buffered_tcp_desc *q,void *dst,size_t count,size_t *lef
   return count;
 }
 #define read_sized_block read_mock
-#define crypto_aead_chacha20poly1305_ietf_decrypt(dest,len,...) ((*(len)=100),0)
+#define crypto_aead_chacha20poly1305_ietf_decrypt(dest,len,...) ((*(len)=100),bad_auth ? -1 : 0)
 static int put(uint32_t timestamp, uint32_t seq) {
   if(seq==90) return 1024; // last packet of previous track
   if(seq<100) stale_delivered++;
   if(!delivered) first_delivery=now;
-  else assert(timestamp-last==1024);
+  else {
+    assert(timestamp-last==1024);
+    if(now-last_put>largest_gap) largest_gap=now-last_put;
+  }
+  last_put=now;
   delivered++; last=timestamp;
   return 1024;
 }
@@ -137,13 +174,12 @@ static void lookahead(void) {
 }
 #define CONFIG_AIRPLAY_2 1
 #define CONFIG_FFMPEG 1
-enum { ap_2=2, buffered_stream=3 };
 static void player_test(int buffered, int first, int gap) {
   struct {
     int airplay_type, airplay_stream_type, ab_buffering, first_packet_timestamp;
     int first_packet_time_to_play, sync_samples_index, sync_samples_count;
   } data={ap_2, buffered?buffered_stream:0,0,123,1000,12,40}, *conn=&data;
-  struct { int timestamp, timestamp_gap; } frame={first?123:456,gap}, *inframe=&frame;
+  struct { int timestamp, timestamp_gap; uint64_t seek_requested_ns; } frame={first?123:456,gap}, *inframe=&frame;
   int resync_requested=1, output_device_has_been_primed=0;
   int sync_error_out_of_bounds=1, frames_to_skip=64, skipping_frames_at_start_of_play=1;
   int frames_previously_retained_in_the_resampler=32;
@@ -162,6 +198,64 @@ static void player_test(int buffered, int first, int gap) {
     assert(conn->sync_samples_index==12 && conn->sync_samples_count==40 && frames_to_skip==64);
   }
 }
+// After an immediate flush the sender can supply a new RTP range while
+// the clock still maps the first authenticated block many seconds ahead.
+enum seek_case { SINGLE, DOUBLE, DELAYED, WRONG_ENDPOINT, FUTURE_ANCHOR, NO_FLUSH, BAD_AUTH };
+static void seek_test(int mode, uint32_t hz, double lead) {
+  rate=hz; now=10000000000ULL; base=UINT32_MAX-12345;
+  delivered=stale_delivered=resets=second_seek=bad_auth=0;
+  largest_gap=last_put=first_delivery=0;
+  char ring[32768];
+  buffered_tcp_desc q={.buffer=ring,.buffer_max_size=sizeof ring,
+     .toq=ring+sizeof ring-106,.eoq=ring+sizeof ring-106,.mutex=PTHREAD_MUTEX_INITIALIZER};
+  uint32_t start=base+(uint32_t)(lead*rate);
+  connection c={.ap2_play_enabled=1,.input_rate=rate,.frames_per_packet=1024,
+     .session_key=&q,.flush_mutex=PTHREAD_MUTEX_INITIALIZER,.reference_time_mutex=PTHREAD_MUTEX_INITIALIZER,
+     .ap2_immediate_flush_requested=mode!=NO_FLUSH,.ap2_seek_requested_ns=now,
+     .ap2_immediate_flush_until_sequence_number=100,.ap2_seek_has_target=1,
+     .ap2_immediate_flush_until_rtp_timestamp=start,.anchor_remote_info_is_valid=1,
+     .last_anchor_local_time=now};
+  active=&c;
+  if(mode==WRONG_ENDPOINT) c.ap2_immediate_flush_until_rtp_timestamp+=rate*4;
+  c.airplay_stream_type=buffered_stream;
+  if(mode==FUTURE_ANCHOR) set_ptp_anchor_info(&c,1,start,now+3000000000ULL);
+  else set_ptp_anchor_info(&c,1,base,now);
+  if(mode==BAD_AUTH) bad_auth=1;
+  if(mode==DOUBLE || mode==DELAYED) {
+    c.ap2_immediate_flush_until_sequence_number=99;
+    c.ap2_immediate_flush_until_rtp_timestamp=start+rate*8;
+    enqueue(&q,99,start+rate*8);
+    second_seek=1; second_target=start;
+    second_at=now+(mode==DOUBLE?80000000ULL:400000000ULL);
+  }
+  for(int i=0;i<150;i++) enqueue(&q,100+i,start+i*1024);
+  run(&c,&q);
+  assert(!second_seek && !stale_delivered);
+  assert(delivered==(mode==BAD_AUTH?0:150));
+  if(mode<=DELAYED) {
+    assert(first_delivery-c.ap2_seek_requested_ns<500000000ULL);
+    assert(largest_gap<50000000ULL);
+    assert(now-first_delivery>2500000000ULL);
+    assert(c.ap2_seek_shift!=0);
+    assert(c.anchor_rtptime==base);
+    uint32_t frame=0;
+    assert(local_time_to_frame(now,&frame,&c)==0);
+    uint64_t mapped=0;
+    assert(frame_to_local_time(frame,&mapped,&c)==0 && now-mapped<25000);
+    set_ptp_anchor_info(&c,1,last,now);
+    assert(!c.ap2_seek_shift && frame_to_local_time(last,&mapped,&c)==0 && mapped==now);
+    c.ap2_seek_shift=123;
+    reset_ptp_anchor_info(&c);
+    assert(!c.ap2_seek_shift && !have_ptp_timing_information(&c));
+    printf("seek mode=%d rate=%u lead=%.3f first=%.1fms frames=%u\n",mode,hz,lead,
+           (first_delivery-c.ap2_seek_requested_ns)/1e6,delivered);
+  } else {
+    assert(!c.ap2_seek_shift);
+    if(mode!=BAD_AUTH) assert(first_delivery>12000000000ULL);
+  }
+  pthread_mutex_destroy(&q.mutex); pthread_mutex_destroy(&c.reference_time_mutex);
+  pthread_mutex_destroy(&c.flush_mutex); active=NULL;
+}
 enum mode { FUTURE, LATE_FLUSH, SCHEDULED, BACKWARD, WRAPPED_FLUSH, CONTINUOUS };
 static void simulate(enum mode scenario, uint32_t hz) {
   resets=0; rate=hz; base=UINT32_MAX-12345; now=10000000000ULL;
@@ -170,7 +264,8 @@ static void simulate(enum mode scenario, uint32_t hz) {
   buffered_tcp_desc q={.buffer=ring,.buffer_max_size=sizeof ring,
      .toq=ring+sizeof ring-106,.eoq=ring+sizeof ring-106,.mutex=PTHREAD_MUTEX_INITIALIZER};
   connection c={.ap2_play_enabled=1,.input_rate=rate,.frames_per_packet=1024,
-     .session_key=&q,.flush_mutex=PTHREAD_MUTEX_INITIALIZER};
+     .session_key=&q,.flush_mutex=PTHREAD_MUTEX_INITIALIZER,.reference_time_mutex=PTHREAD_MUTEX_INITIALIZER};
+  set_ptp_anchor_info(&c,1,base,now);
   uint32_t start=base+rate/2;
   if(scenario==FUTURE || scenario==LATE_FLUSH) {
     for(int i=0;i<8;i++) enqueue(&q,92+i,base+111*rate+751+i*1024);
@@ -203,6 +298,7 @@ static void simulate(enum mode scenario, uint32_t hz) {
   if(scenario==SCHEDULED) assert(first_delivery>12000000000ULL);
   else assert(first_delivery<10200000000ULL);
   assert(now-first_delivery>2500000000ULL);
+  pthread_mutex_destroy(&c.reference_time_mutex);
   pthread_mutex_destroy(&c.flush_mutex); pthread_mutex_destroy(&q.mutex);
   printf("rate=%u scenario=%d delivered=%u\n",rate,scenario,delivered);
 }
@@ -212,12 +308,19 @@ int main(void) {
   for(int i=0;i<=CONTINUOUS;i++) {
     simulate(i,44100); simulate(i,48000);
   }
+  double leads[]={11.553316,14.890834,28.136413,28.793765,30.978411};
+  for(int k=0;k<2;k++){
+    uint32_t hz=k?48000:44100;
+    for(int mode=SINGLE;mode<=DELAYED;mode++)
+      for(unsigned i=0;i<sizeof leads/sizeof *leads;i++) seek_test(mode,hz,leads[i]);
+    for(int mode=WRONG_ENDPOINT;mode<=BAD_AUTH;mode++) seek_test(mode,hz,3.0);
+  }
   puts("AP2 sustained playback simulations passed");
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
     test = Path(tmp) / "buffered.c"
-    test.write_text(stub + helpers + driver.replace("/* LOOP */", loop)
+    test.write_text(stub.replace("/* PTP */", clock) + helpers + driver.replace("/* LOOP */", loop)
                     .replace("/* RESYNC */", resync).replace("/* HISTORY */", history))
     exe = test.with_suffix("")
     subprocess.run(["cc", "-I", str(root), "-pthread", str(test), str(root / "utilities/mod23.c"),
