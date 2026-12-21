@@ -150,9 +150,9 @@ docker compose up -d
 .github/workflows/docker-publish.yml
 ```
 
-PR 会构建并启动稳定版和实验版两套镜像，并将测试镜像保存到 GitHub Actions Artifacts。合并到 `main`、推送 `v*` 标签，或在这些引用上手动选择 `publish`，会在稳定镜像通过测试后发布。日常手动运行只验证。
+PR、合并到 `main` 和日常手动运行都会构建并测试接收端及 WebUI。只有对当前 `main` 手动选择 `publish` 并填写两个现有 `latest` 的完整摘要，才会发布。普通推送不会改变 Docker Hub。发布会检查正式版本、上游提交、本仓库提交及标签摘要，保留两份回退标签，并直接使用本次通过测试的镜像。若第二个镜像切换失败，脚本尝试将已切换的镜像恢复到原摘要。两个仓库无法原子切换。
 
-`.github/workflows/upstream-sync.yml` 每小时比较锁定版本和上游分支。差异及比较链接出现在运行摘要里，由维护者审查后通过 PR 更新版本锁。
+`.github/workflows/upstream-sync.yml` 每六小时和手动触发时检查正式 Release、master、development 及 NQPTP。发现更高的稳定版本会在独立分支更新锁文件并触发无发布权限的测试。若仓库允许 Actions 创建 PR，则创建草稿，否则可通过运行摘要里的比较链接审查。不会自动合并或发布。已有候选分支不会被覆盖。PR 和升级分支的镜像保留在 `nas-stable` 构建产物中。
 
 流水线检查 WebUI 与 Compose，编译两个容器，再验证 AirPlay 2 与 NQPTP 的 SMI、Bonjour 公告、D-Bus/MPRIS、重启前后设备 ID、NQPTP 退出处理及 WebUI HTTP。飞牛部署和 Apple 家庭实机验证见 [部署文档](DEPLOY.md#飞牛升级与家庭-app-验证)。
 
@@ -161,7 +161,6 @@ PR 会构建并启动稳定版和实验版两套镜像，并将测试镜像保�
 ```text
 DOCKERHUB_USERNAME=你的 Docker Hub 用户名
 DOCKERHUB_TOKEN=你的 Docker Hub access token
-DOCKERHUB_NAMESPACE=镜像 namespace，可选；不填时使用 DOCKERHUB_USERNAME
 ```
 
 推送后的镜像名：
@@ -169,8 +168,8 @@ DOCKERHUB_NAMESPACE=镜像 namespace，可选；不填时使用 DOCKERHUB_USERNA
 ```text
 docker.io/hanfu1997/airplay:latest
 docker.io/hanfu1997/airplay-panel:latest
-docker.io/hanfu1997/airplay:<commit-sha>
-docker.io/hanfu1997/airplay-panel:<commit-sha>
+docker.io/hanfu1997/airplay:<version>-<commit前8位>
+docker.io/hanfu1997/airplay-panel:<version>-<commit前8位>
 ```
 
 ## 图标机制和限制
@@ -180,14 +179,14 @@ AirPlay 选择器不读取你提供的图片，它读取接收端上报的 model
 Docker 构建时会把 shairport-sync 源码里的硬编码：
 
 ```c
-config.model = strdup("ShairportSync");
+config.model = xstrdup("ShairportSync");
 ```
 
 改成读取运行时环境变量：
 
 ```c
 { const char *_sps_m = getenv("SPS_MODEL");
-  config.model = strdup((_sps_m && *_sps_m) ? _sps_m : "ShairportSync"); }
+  config.model = xstrdup((_sps_m && *_sps_m) ? _sps_m : "ShairportSync"); }
 ```
 
 构建脚本会在 `sed` 前后用 `grep` 自检。没命中会直接失败，并打印 `config.model` 实际所在行，避免静默产出未打补丁的镜像。

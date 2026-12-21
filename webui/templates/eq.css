@@ -1,0 +1,44 @@
+#eqOpen { width: 100%; background: transparent; }
+#eqDialog { position: fixed; inset: 0; width: min(500px, calc(100% - 24px)); background: color-mix(in srgb, var(--bg2) 90%, transparent); }
+#eqDialog .advanced-dialog-head { margin-bottom: 10px; }
+#eqSupport { margin: 4px 0 10px; color: var(--secondary); }
+#eqControls { min-width: 0; padding: 0; margin: 0; border: 0; }
+#eqControls:disabled { opacity: .55; }
+#eqDialog .eq-power, .eq-actions, .eq-footer, #eqGraph div {
+  display: flex; justify-content: space-between; align-items: center;
+}
+#eqDialog .eq-power { margin: 0; font-size: 16px; }
+#eqOn:focus-visible + .switch-track { outline: 3px solid var(--ring); }
+#eqGraph { color: var(--blue); margin-block: 4px 14px; }
+#eqGraph svg { width: 100%; height: 84px; }
+#eqGraph div { font-size: 12px; color: var(--secondary); font-weight: 600; }
+#eqPresets { display: flex; gap: 4px; background: var(--fill); border-radius: 13px; padding: 4px; }
+#eqPresets button {
+  flex: 1; min-height: 36px; padding: 0; border-radius: 10px;
+  background: transparent; font-size: 14px; font-weight: 650;
+}
+#eqPresets [aria-pressed="true"] { color: white; background: var(--blue); }
+#eqBands { margin: 8px 0; }
+#eqDialog .eq-band {
+  display: grid; grid-template-columns: 63px minmax(0,1fr) 66px;
+  gap: 10px; align-items: center; margin: 0; min-height: 44px;
+  font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums;
+}
+.eq-band output { text-align: right; font-size: 13px; color: var(--secondary); }
+.eq-band output.changed { color: var(--blue); }
+#eqBands input { width: 100%; min-width: 0; height: 38px; }
+#eqBands input::-webkit-slider-runnable-track {
+  height: 6px;
+  background: linear-gradient(to right, var(--fill-strong) var(--lo), var(--blue) var(--lo) var(--hi), var(--fill-strong) var(--hi));
+}
+#eqBands input::-webkit-slider-thumb { width: 24px; height: 24px; margin-top: -9px; }
+.eq-actions { border-top: 1px solid var(--separator); padding-top: 6px; }
+.eq-actions button, #eqRetry { color: var(--blue); background: transparent; font-size: 14px; font-weight: 650; min-height: 40px; padding: 0; }
+.eq-actions button:disabled { opacity: .45; }
+.eq-footer { gap: 10px; color: var(--secondary); font-size: 13px; line-height: 1.45; }
+.eq-footer.error { color: var(--red); }
+@media (max-width: 420px), (max-height: 780px) {
+  #eqDialog .advanced-dialog-content { padding: 16px; }
+  #eqDialog .eq-band { font-size: 13px; grid-template-columns: 55px minmax(0,1fr) 60px; gap: 6px; min-height: 40px; }
+  #eqGraph svg { height: 64px; }
+}

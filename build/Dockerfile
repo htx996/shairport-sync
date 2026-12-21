@@ -3,10 +3,9 @@
 FROM debian:bookworm-slim AS builder
 
 ARG TARGETARCH=amd64
-ARG SHAIRPORT_SYNC_REF=master
-ARG NQPTP_REF=main
+ARG SHAIRPORT_SYNC_REF
+ARG NQPTP_REF
 ARG RAOP_AM_MODEL=""
-ARG ENABLE_MRP_RELAY=0
 
 RUN set -eux; \
     if [ "$TARGETARCH" != "amd64" ]; then \
@@ -45,31 +44,44 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
+COPY upstream-versions.json /src/
 
 RUN set -eux; \
     git clone https://github.com/mikebrady/nqptp.git; \
     cd nqptp; \
-    git checkout "$NQPTP_REF"; \
+    locked=$(python3 -c 'import json; print(json.load(open("/src/upstream-versions.json"))["nqptp"]["commit"])'); \
+    test "${NQPTP_REF:-$locked}" = "$locked"; \
+    git checkout --detach "$locked"; \
     autoreconf -fi; \
     ./configure --prefix=/usr; \
     make -j"$(nproc)"; \
     make DESTDIR=/opt/root install
 
+COPY build/test-ap2-seek.py /src/
+COPY build/test-ap2-stream.py build/patches/ap2-buffered-timeline.patch /src/
+COPY build/live-eq.h build/test-live-eq.c build/patches/live-eq.patch /src/
 COPY build/patch-model.py build/nas-device-id.h /src/
-COPY build/patches/20ccd642-dacp-http-bounds.patch /src/
+COPY build/patches/2181-homekit-control.patch build/test-homekit-identity.c /src/
+COPY build/patches/alsa-recover-xrun-before-write.patch build/test-alsa-xrun.py /src/
 
 RUN set -eux; \
     git clone https://github.com/mikebrady/shairport-sync.git; \
     cd shairport-sync; \
-    git checkout "$SHAIRPORT_SYNC_REF"; \
-    if [ "$(git rev-parse HEAD)" = "7ce90d89529dd760488f20592a7cbff626672f6c" ]; then \
-      git apply --check /src/20ccd642-dacp-http-bounds.patch; \
-      git apply /src/20ccd642-dacp-http-bounds.patch; \
-    fi; \
+    locked=$(python3 -c 'import json; print(json.load(open("/src/upstream-versions.json"))["shairport_sync"]["commit"])'); \
+    test "${SHAIRPORT_SYNC_REF:-$locked}" = "$locked"; \
+    git checkout --detach "$locked"; \
+    cp /src/live-eq.h .; \
+    git apply /src/live-eq.patch; \
+    git apply /src/ap2-buffered-timeline.patch; \
+    python3 /src/test-ap2-seek.py .; \
+    python3 /src/test-ap2-stream.py .; \
+    cc -O2 -Wall -Wextra -Werror -pthread /src/test-live-eq.c -lm -o /tmp/test-live-eq; \
+    /tmp/test-live-eq; \
+    git apply /src/alsa-recover-xrun-before-write.patch; \
+    python3 /src/test-alsa-xrun.py audio_alsa.c; \
+    git apply /src/2181-homekit-control.patch; \
     cp /src/nas-device-id.h .; \
     python3 /src/patch-model.py . "$RAOP_AM_MODEL"; \
-    set --; \
-    if [ "$ENABLE_MRP_RELAY" = 1 ]; then set -- --with-mrp-relay; fi; \
     autoreconf -fi; \
     ./configure --prefix=/usr --sysconfdir=/etc \
       --with-alsa \
@@ -81,8 +93,12 @@ RUN set -eux; \
       --with-metadata \
       --with-metadata-pipe \
       --with-dbus-interface \
-      --with-mpris-interface "$@"; \
+      --with-mpris-interface --with-mrp-relay; \
     make -j"$(nproc)"; \
+    cc -DCONFIG_GCRYPT -pthread -I. /src/test-homekit-identity.c \
+        lib_pair_ap.a $(pkg-config --cflags --libs libgcrypt libsodium libplist-2.0) \
+        -o /tmp/test-homekit-identity; \
+    /tmp/test-homekit-identity; \
     make DESTDIR=/opt/root install
 
 FROM debian:bookworm-slim AS runtime
@@ -113,6 +129,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
       libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
+LABEL io.htx996.live-eq="1"
 ENV TZ=Asia/Shanghai
 
 COPY --from=builder /opt/root/ /
@@ -123,4 +140,9 @@ RUN chmod +x /usr/local/bin/entrypoint.sh && mkdir -p /config /run/dbus \
     && dbus-uuidgen --ensure
 
 VOLUME ["/config"]
+HEALTHCHECK --interval=15s --timeout=3s --start-period=15s --retries=3 \
+  CMD test -s /run/shairport-sync/receiver.pid && \
+      kill -0 "$(cat /run/shairport-sync/receiver.pid)" && \
+      dbus-send --bus=unix:path=/run/shairport-sync/media-bus --print-reply --reply-timeout=1000 \
+      --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetId >/dev/null
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

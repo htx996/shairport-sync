@@ -246,6 +246,33 @@ def test_container_discovery_uses_image_when_name_is_rewritten():
     assert choose_shairport_container([receiver]) is receiver
 
 
+def test_container_discovery_rejects_unrelated_running_container():
+    unrelated = fake_container("note-service", "example/notes:latest")
+
+    assert choose_shairport_container([unrelated]) is None
+
+
+def test_container_discovery_rejects_image_repository_prefix_collisions():
+    similar = fake_container("audio-tools", "hanfu1997/airplay-tools:latest")
+    mirrored = fake_container("unrelated-mirror", "mirror.example/hanfu1997/airplay:latest")
+
+    assert choose_shairport_container([similar, mirrored]) is None
+
+
+def test_container_discovery_accepts_docker_hub_alias_and_digest():
+    receiver = fake_container("second-room", "index.docker.io/hanfu1997/airplay@sha256:" + "a" * 64)
+
+    assert choose_shairport_container([receiver]) is receiver
+
+
+def test_container_discovery_keeps_custom_image_hint_for_stopped_receiver(monkeypatch):
+    monkeypatch.setattr(app_module, "AIRPLAY_IMAGE_HINTS", ("example/custom-receiver",))
+    receiver = fake_container("second-room", "example/custom-receiver:v1", status="exited")
+    unrelated = fake_container("note-service", "example/notes:latest")
+
+    assert choose_shairport_container([unrelated, receiver]) is receiver
+
+
 def test_realtime_volume_does_not_persist_unsaved_settings(monkeypatch):
     saved_settings = normalize_settings(
         {
@@ -308,3 +335,36 @@ def test_non_object_json_cannot_overwrite_settings(monkeypatch):
     with app_module.app.test_client() as client:
         assert client.post("/api/save", json=[]).status_code == 400
         assert client.post("/api/save", json=["bad"]).status_code == 400
+
+
+def test_live_eq_is_independent_of_config_and_has_separate_favorite(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_module, "CONFIG_DIR", tmp_path / "config")
+    monkeypatch.setattr(app_module, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(app_module, "live_eq_supported", lambda: True)
+    client = app_module.app.test_client()
+    assert client.get("/api/live-eq").json == {
+        "enabled": False, "gains": [0] * 7, "favorite": None, "supported": True
+    }
+    gains = [1.5, 0, -1, 2, -3, 12, -12]
+    body = {"enabled": True, "gains": gains}
+    assert client.post("/api/live-eq", json=body).json == body
+    path = tmp_path / "config" / "live-eq.v1"
+    assert list(path.parent.iterdir()) == [path]
+    assert path.read_bytes() == b"EQ1 1 3 0 -2 4 -6 24 -24\n"
+    assert client.post("/api/live-eq/favorite", json=body).status_code == 200
+    assert client.post("/api/live-eq", json={"enabled": False, "gains": [0] * 7}).status_code == 200
+    state = client.get("/api/live-eq").json
+    assert not state["enabled"] and state["gains"] == [0] * 7 and state["favorite"] == gains
+    path.write_bytes(b"bad input")
+    assert not client.get("/api/live-eq").json["enabled"]
+
+
+def test_live_eq_rejects_bad_requests(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_module, "CONFIG_DIR", tmp_path)
+    client = app_module.app.test_client()
+    for value in [0.1, 12.5, -13, True, "bad", None, float("nan"), float("inf")]:
+        body = {"enabled": True, "gains": [value] + [0] * 6}
+        assert client.post("/api/live-eq", json=body).status_code == 400
+    assert client.post("/api/live-eq", json={"enabled": True, "gains": [0]}).status_code == 400
+    assert client.post("/api/live-eq", json={}, headers={"Origin": "http://other"}).status_code == 403
+    assert not list(tmp_path.iterdir())

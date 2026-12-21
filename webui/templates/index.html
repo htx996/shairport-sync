@@ -1907,6 +1907,7 @@
       }
 
     }
+    {% include 'eq.css' %}
   </style>
 </head>
 <body>
@@ -1976,6 +1977,10 @@
                 </span>
               </span>
             </div>
+            <button class="row" type="button" id="eqOpen" aria-haspopup="dialog">
+              <span class="row-label">实时调音</span>
+              <span class="row-control"><span id="eqSummary">均衡器</span><span class="chevron"></span></span>
+            </button>
             <label class="row">
               <span class="row-label">忽略 iOS 音量</span>
               <span class="row-control">
@@ -2028,6 +2033,8 @@
       </section>
     </section>
   </main>
+
+  {% include 'eq.html' %}
 
   <dialog class="advanced-dialog liquid" id="advancedDialog" aria-labelledby="advancedDialogTitle">
     <div class="advanced-dialog-content">
@@ -2526,6 +2533,8 @@
       $("saveBtn").addEventListener("click", () => { bounce($("saveBtn")); saveAndRestart(); });
       $("deviceObject").addEventListener("click", () => { bounce($("deviceObject")); restartOnly(); });
     }
+
+    {% include 'eq.js' %}
 
     setTheme(themePreference);
     bindEvents();
