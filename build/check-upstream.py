@@ -1,4 +1,4 @@
-"""Report moving refs, but propose changes only for a newer stable release."""
+"""Select only newer upstream stable releases. Movements on other refs are informational."""
 import json
 import os
 from pathlib import Path
@@ -48,10 +48,11 @@ def main():
         summary.append(f"- [{repo}:{branch} {head[:10]}](https://github.com/{repo}/compare/{locked}...{head})")
     if newer:
         repo = os.environ["GITHUB_REPOSITORY"]
-        branch = f"update/shairport-{version}"
+        branch = f"update/shairport-{version}-{os.environ['GITHUB_SHA'][:8]}"
         refs = json.loads(gh("api", f"repos/{repo}/git/matching-refs/heads/{branch}"))
-        if any(ref["ref"] == f"refs/heads/{branch}" for ref in refs):
-            summary.append(f"[Review existing branch](https://github.com/{repo}/compare/main...{branch}?expand=1)")
+        if (os.environ["GITHUB_EVENT_NAME"] == "schedule" and
+                any(ref["ref"] == f"refs/heads/{branch}" for ref in refs)):
+            summary.append(f"Already attempted. Run manually to retry. [Review existing branch](https://github.com/{repo}/compare/main...{branch}?expand=1)")
         else:
             with open(os.environ["GITHUB_OUTPUT"], "a") as out:
                 print(f"version={version}\ncommit={sha}", file=out)

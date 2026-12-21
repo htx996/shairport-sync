@@ -150,9 +150,18 @@ docker compose up -d
 .github/workflows/docker-publish.yml
 ```
 
-PR、合并到 `main` 和日常手动运行都会构建并测试接收端及 WebUI。只有对当前 `main` 手动选择 `publish` 并填写两个现有 `latest` 的完整摘要，才会发布。普通推送不会改变 Docker Hub。发布会检查正式版本、上游提交、本仓库提交及标签摘要，保留两份回退标签，并直接使用本次通过测试的镜像。若第二个镜像切换失败，脚本尝试将已切换的镜像恢复到原摘要。两个仓库无法原子切换。
+### 正式版自动升级
 
-`.github/workflows/upstream-sync.yml` 每六小时和手动触发时检查正式 Release、master、development 及 NQPTP。发现更高的稳定版本会在独立分支更新锁文件并触发无发布权限的测试。若仓库允许 Actions 创建 PR，则创建草稿，否则可通过运行摘要里的比较链接审查。不会自动合并或发布。已有候选分支不会被覆盖。PR 和升级分支的镜像保留在 `nas-stable` 构建产物中。
+`.github/workflows/upstream-sync.yml` 每 6 小时检查一次。只有上游发布更高的正式版本才触发升级。开发分支、NQPTP 的变化仅在摘要里报告。版本相同、回退或预发布都不会更新镜像。
+
+1. 记录两个现有 `latest` 的摘要，从当前 `main` 创建独立分支，仅更新 `upstream-versions.json` 中 Shairport Sync 的版本与提交。
+2. 在没有发布凭据的作业中编译并测试该提交，用当前正式镜像验证升级后的设备身份。测试完成后打包两个镜像并记录校验值。
+3. 确认分支只含预期的版本锁变化、上游版本和目标提交仍然一致、主分支和线上镜像没有变化，再由 GitHub 合并测试过的提交。无需机器人创建或批准 PR。
+4. 检查合并后的源码树、压缩包校验值、镜像架构、版本和源码提交。沿用同一次运行中通过测试的镜像，发布带版本与合并提交号的标签，保留回退标签，并更新两个仓库的 `latest` 和 `previous`。
+
+测试或补丁失败时停止合并，定时任务不会重复构建同一基线的失败分支。临时失败可手动运行上游检查重试。若已合并但发布失败，可在原构建产物保留期内重跑失败作业。两个 Docker Hub 仓库无法原子切换，部分失败时会尝试还原本次改动过的 `latest`。每次发布的独立回退标签见运行摘要。
+
+选中 `rehearsal` 可用现有版本演练编译、镜像导出和发布前验证，不合并也不推送。普通 PR 及 main 推送只做测试。保留手动发布入口，需在当前 main 选择 `publish` 并填写两个现有 `latest` 的完整摘要。镜像发布不会主动更新 NAS 容器。
 
 流水线检查 WebUI 与 Compose，编译两个容器，再验证 AirPlay 2 与 NQPTP 的 SMI、Bonjour 公告、D-Bus/MPRIS、重启前后设备 ID、NQPTP 退出处理及 WebUI HTTP。飞牛部署和 Apple 家庭实机验证见 [部署文档](DEPLOY.md#飞牛升级与家庭-app-验证)。
 
@@ -168,6 +177,8 @@ DOCKERHUB_TOKEN=你的 Docker Hub access token
 ```text
 docker.io/hanfu1997/airplay:latest
 docker.io/hanfu1997/airplay-panel:latest
+docker.io/hanfu1997/airplay:previous
+docker.io/hanfu1997/airplay-panel:previous
 docker.io/hanfu1997/airplay:<version>-<commit前8位>
 docker.io/hanfu1997/airplay-panel:<version>-<commit前8位>
 ```

@@ -4,6 +4,17 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+    inputs:
+      candidate:
+        required: true
+        type: string
+      baseline:
+        required: true
+        type: string
+    outputs:
+      checksum:
+        value: ${{ jobs.docker.outputs.checksum }}
   workflow_dispatch:
     inputs:
       publish:
@@ -25,11 +36,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: python -m pip install -r webui/requirements.txt pytest
       - run: PYTHONPATH=webui pytest -q webui/test_conf.py
+      - run: python3 -m unittest discover -s build -p "test_release*.py"
       - run: docker compose config --quiet
       - run: bash -n build/entrypoint.sh && bash -n build/smoke-test.sh && bash -n build/publish-tested.sh
 
@@ -37,6 +52,8 @@ jobs:
     name: Build and smoke test
     runs-on: ubuntu-latest
     needs: test
+    outputs:
+      checksum: ${{ steps.export.outputs.checksum }}
     concurrency:
       group: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && 'dockerhub-airplay-latest' || github.run_id }}
       cancel-in-progress: false
@@ -45,6 +62,9 @@ jobs:
       CHANNEL: stable
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate || github.sha }}
+          persist-credentials: false
       - uses: docker/setup-buildx-action@v3
 
       - name: Resolve locked refs
@@ -77,7 +97,7 @@ jobs:
           load: true
           labels: |
             org.opencontainers.image.version=${{ steps.upstream.outputs.version }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ inputs.candidate || github.sha }}
           tags: airplay-ci:stable
           build-args: |
             SHAIRPORT_SYNC_REF=${{ steps.upstream.outputs.shairport_sync_ref }}
@@ -92,7 +112,7 @@ jobs:
           load: true
           labels: |
             org.opencontainers.image.version=${{ steps.upstream.outputs.version }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ inputs.candidate || github.sha }}
           tags: airplay-panel-ci:stable
           build-args: |
             SHAIRPORT_SYNC_VERSION=${{ steps.upstream.outputs.version }}
@@ -101,15 +121,19 @@ jobs:
         env:
           UPSTREAM_VERSION: ${{ steps.upstream.outputs.version }}
           CHECK_HOME_CONTROL_EXPERIMENT: "1"
-          LEGACY_RECEIVER: hanfu1997/airplay@sha256:370e5456e54c55b19d216f5164749fea9c7b6a8dbf268efe8861396532400b55
+          LEGACY_RECEIVER: hanfu1997/airplay@${{ inputs.baseline || 'sha256:81ce556b18b18a5b9b3957344e16d26d9074797e4bc21ec5129fc9d7f0c9b576' }}
         run: bash build/smoke-test.sh "airplay-ci:$CHANNEL" "airplay-panel-ci:$CHANNEL" "$UPSTREAM_VERSION"
 
       - name: Export test images
-        if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/update/')
-        run: docker save "airplay-ci:$CHANNEL" "airplay-panel-ci:$CHANNEL" | gzip -1 > "$CHANNEL-images.tar.gz"
+        if: inputs.candidate != '' || github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/update/')
+        id: export
+        run: |
+          set -euo pipefail
+          docker save "airplay-ci:$CHANNEL" "airplay-panel-ci:$CHANNEL" | gzip -1 > "$CHANNEL-images.tar.gz"
+          echo "checksum=$(sha256sum "$CHANNEL-images.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Upload test images for NAS verification
-        if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/update/')
+        if: inputs.candidate != '' || github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/update/')
         uses: actions/upload-artifact@v4
         with:
           name: nas-stable
@@ -118,7 +142,7 @@ jobs:
           retention-days: 7
 
       - name: Publish verified pair with rollback tags
-        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main' && github.repository == 'htx996/shairport-sync'
+        if: inputs.candidate == '' && github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main' && github.repository == 'htx996/shairport-sync'
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
