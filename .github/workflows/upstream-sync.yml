@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "17 */6 * * *"
   workflow_dispatch:
+    inputs:
+      rehearsal:
+        description: Test the locked version and release artifact without writing branches or tags
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -20,6 +25,8 @@ jobs:
     outputs:
       version: ${{ steps.check.outputs.version }}
       commit: ${{ steps.check.outputs.commit }}
+      receiver: ${{ steps.snapshot.outputs.receiver }}
+      panel: ${{ steps.snapshot.outputs.panel }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -28,38 +35,104 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 build/check-upstream.py
+      - id: snapshot
+        if: steps.check.outputs.version != '' || inputs.rehearsal
+        run: bash build/release-baseline.sh >> "$GITHUB_OUTPUT"
 
-  propose:
+  prepare:
     needs: check
-    if: needs.check.outputs.version != ''
+    if: needs.check.outputs.version != '' && !inputs.rehearsal
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write
-      pull-requests: write
-      actions: write
-    env:
-      VERSION: ${{ needs.check.outputs.version }}
-      COMMIT: ${{ needs.check.outputs.commit }}
-      GH_TOKEN: ${{ github.token }}
+    outputs:
+      sha: ${{ steps.prepare.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
-      - name: Prepare an isolated release update and run CI without publishing
+      - id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+        run: bash build/stable-update.sh prepare
+
+  verify:
+    needs: [check, prepare]
+    if: >-
+      !cancelled() && needs.check.result == 'success' &&
+      (inputs.rehearsal || (needs.prepare.result == 'success' && needs.prepare.outputs.sha != ''))
+    uses: ./.github/workflows/docker-publish.yml
+    with:
+      candidate: ${{ needs.prepare.outputs.sha || github.sha }}
+      baseline: ${{ needs.check.outputs.receiver }}
+
+  merge:
+    needs: [check, prepare, verify]
+    if: >-
+      !inputs.rehearsal && needs.prepare.result == 'success' &&
+      needs.verify.result == 'success' && needs.verify.outputs.checksum != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.merge.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+          CANDIDATE: ${{ needs.prepare.outputs.sha }}
+          RECEIVER_DIGEST: ${{ needs.check.outputs.receiver }}
+          PANEL_DIGEST: ${{ needs.check.outputs.panel }}
+        run: bash build/stable-update.sh merge
+
+  release:
+    needs: [check, prepare, verify, merge]
+    if: >-
+      !cancelled() && needs.check.result == 'success' && needs.verify.result == 'success' &&
+      (inputs.rehearsal || (needs.merge.result == 'success' && needs.merge.outputs.sha != ''))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: dockerhub-airplay-latest
+      cancel-in-progress: false
+    env:
+      TESTED_SHA: ${{ needs.prepare.outputs.sha || github.sha }}
+      RELEASE_SHA: ${{ needs.merge.outputs.sha || github.sha }}
+      RECEIVER_DIGEST: ${{ needs.check.outputs.receiver }}
+      PANEL_DIGEST: ${{ needs.check.outputs.panel }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_SHA }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - uses: actions/download-artifact@v4
+        with:
+          name: nas-stable
+      - name: Verify and load the exact images from the test job
+        env:
+          EXPECTED: ${{ needs.verify.outputs.checksum }}
         run: |
           set -euo pipefail
-          branch="update/shairport-$VERSION"
-          test "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)" = "$GITHUB_SHA"
-          git switch -c "$branch"
-          python3 build/check-upstream.py --update "$VERSION" "$COMMIT"
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add upstream-versions.json
-          git commit -m "Test upstream Shairport Sync $VERSION with custom NAS patches"
-          git push origin "HEAD:refs/heads/$branch"
-          echo "[Review $VERSION]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...$branch?expand=1)" >> "$GITHUB_STEP_SUMMARY"
-          gh workflow run docker-publish.yml --ref "$branch" -f publish=false
-          if ! gh pr create --repo "$GITHUB_REPOSITORY" --draft --base main --head "$branch" \
-              --title "测试 Shairport Sync $VERSION" \
-              --body "上游 https://github.com/mikebrady/shairport-sync/releases/tag/$VERSION 。保留自定义补丁，检查构建结果后再合并。"; then
-            echo "::warning::Automatic PR creation unavailable. Review the branch using the summary link."
-          fi
+          [[ $EXPECTED =~ ^[0-9a-f]{64}$ ]]
+          echo "$EXPECTED  stable-images.tar.gz" | sha256sum -c -
+          docker load -i stable-images.tar.gz
+      - name: Check release without logging in or pushing
+        if: inputs.rehearsal
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash build/publish-tested.sh --check
+      - name: Promote tested images after merge
+        if: >-
+          !inputs.rehearsal && needs.merge.result == 'success' &&
+          needs.merge.outputs.sha != '' && needs.prepare.result == 'success'
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash build/publish-tested.sh
