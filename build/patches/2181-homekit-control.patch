@@ -1,21 +1,24 @@
-Subject: Allow opt-in HomeKit pairing identity and status advertisement
-Discussion: https://github.com/mikebrady/shairport-sync/discussions/2181#discussioncomment-20314530
+Subject: Preserve optional HomeKit identity and legacy psi formatting on 5.9
+Discussion: https://github.com/mikebrady/shairport-sync/discussions/2181
 
 diff --git a/common.h b/common.h
-index f450317..cf369ab 100644
+index 1266fb6..3436253 100644
 --- a/common.h
 +++ b/common.h
-@@ -402,4 +402,5 @@ typedef struct {
+@@ -401,6 +401,7 @@ typedef struct {
+   uint8_t airplay_pk[32];  // public key
    char *pk_string;
    char *nqptp_shared_memory_interface_name; // client name for nqptp service
 +  int experimental_home_control;          // opt-in HomeKit identity and status advertisement
    int enable_HK_Access_Control;             // true if the device is part of an Apple Home
    unsigned int volumeControlType; // may be associated with different volume control arrangements
+   int airplay_2_44100_only_mode; // some sources can't transcode 44.1 k to 48k and won't play
 diff --git a/pair_ap/pair.c b/pair_ap/pair.c
 index 80a4895..ecdad76 100644
 --- a/pair_ap/pair.c
 +++ b/pair_ap/pair.c
-@@ -332,4 +332,15 @@ pair_setup_new(enum pair_type type, const char *pin, pair_cb add_cb, void *cb_ar
+@@ -331,6 +331,17 @@ pair_setup_new(enum pair_type type, const char *pin, pair_cb add_cb, void *cb_ar
+   return sctx;
  }
 
 +int
@@ -31,7 +34,9 @@ index 80a4895..ecdad76 100644
 +
  void
  pair_setup_free(struct pair_setup_context *sctx)
-@@ -540,4 +551,15 @@ pair_verify_new(enum pair_type type, const char *client_setup_keys, pair_cb get_
+ {
+@@ -539,6 +550,17 @@ pair_verify_new(enum pair_type type, const char *client_setup_keys, pair_cb get_
+   return vctx;
  }
 
 +int
@@ -47,11 +52,13 @@ index 80a4895..ecdad76 100644
 +
  void
  pair_verify_free(struct pair_verify_context *vctx)
+ {
 diff --git a/pair_ap/pair.h b/pair_ap/pair.h
 index c78d272..ec1c284 100644
 --- a/pair_ap/pair.h
 +++ b/pair_ap/pair.h
-@@ -99,4 +99,7 @@ typedef void (*pair_list_cb)(pair_cb list_cb, void *list_cb_arg, void *cb_arg);
+@@ -98,6 +98,9 @@ typedef void (*pair_list_cb)(pair_cb list_cb, void *list_cb_arg, void *cb_arg);
+  */
  struct pair_setup_context *
  pair_setup_new(enum pair_type type, const char *pin, pair_cb add_cb, void *cb_arg, const char *device_id);
 +/* Set the HomeKit server's wire identifier before processing messages, keeping its signing key. */
@@ -59,7 +66,9 @@ index c78d272..ec1c284 100644
 +pair_setup_set_server_identifier(struct pair_setup_context *sctx, const char *identifier);
  void
  pair_setup_free(struct pair_setup_context *sctx);
-@@ -162,4 +165,7 @@ pair_setup_response3(struct pair_setup_context *sctx, const uint8_t *in, size_t
+
+@@ -161,6 +164,9 @@ pair_setup_response3(struct pair_setup_context *sctx, const uint8_t *in, size_t
+  */
  struct pair_verify_context *
  pair_verify_new(enum pair_type type, const char *client_setup_keys, pair_cb get_cb, void *cb_arg, const char *device_id);
 +/* Match the HomeKit identifier used by pair-setup without deriving a new signing key. */
@@ -67,11 +76,13 @@ index c78d272..ec1c284 100644
 +pair_verify_set_server_identifier(struct pair_verify_context *vctx, const char *identifier);
  void
  pair_verify_free(struct pair_verify_context *vctx);
+
 diff --git a/rtsp.c b/rtsp.c
-index 94a6d44..3d341e4 100644
+index b38a916..82b4f49 100644
 --- a/rtsp.c
 +++ b/rtsp.c
-@@ -1859,4 +1859,9 @@ void handle_pair_verify(rtsp_conn_info *conn, rtsp_message *req, rtsp_message *r
+@@ -1840,6 +1850,11 @@ void handle_pair_verify(rtsp_conn_info *conn, rtsp_message *req, rtsp_message *r
+   if (!conn->ap2_pairing_context.verify_ctx) {
      conn->ap2_pairing_context.verify_ctx =
          pair_verify_new(PAIR_SERVER_HOMEKIT, NULL, NULL, NULL, config.airplay_device_id);
 +    if (config.experimental_home_control && conn->ap2_pairing_context.verify_ctx &&
@@ -80,8 +91,10 @@ index 94a6d44..3d341e4 100644
 +      conn->ap2_pairing_context.verify_ctx = NULL;
 +    }
      if (!conn->ap2_pairing_context.verify_ctx) {
-       debug(1, "Error creating verify context");
-@@ -1930,4 +1935,9 @@ void handle_pair_setup(rtsp_conn_info *conn, rtsp_message *req, rtsp_message *re
+       debug_conn(1, conn, "Error creating verify context");
+       resp->respcode = 500; // Internal Server Error
+@@ -1908,6 +1923,11 @@ void handle_pair_setup(rtsp_conn_info *conn, rtsp_message *req, rtsp_message *re
+   if (!conn->ap2_pairing_context.setup_ctx) {
      conn->ap2_pairing_context.setup_ctx =
          pair_setup_new(PAIR_SERVER_HOMEKIT, config.password, NULL, NULL, config.airplay_device_id);
 +    if (config.experimental_home_control && conn->ap2_pairing_context.setup_ctx &&
@@ -90,12 +103,14 @@ index 94a6d44..3d341e4 100644
 +      conn->ap2_pairing_context.setup_ctx = NULL;
 +    }
      if (!conn->ap2_pairing_context.setup_ctx) {
-       debug(1, "Error creating setup context");
+       debug_conn(1, conn, "Error creating setup context");
+       resp->respcode = 500; // Internal Server Error
 diff --git a/shairport.c b/shairport.c
-index 147d3d0..ff7370d 100644
+index 592c47c..cf354b1 100644
 --- a/shairport.c
 +++ b/shairport.c
-@@ -1819,4 +1819,8 @@ int parse_options(int argc, char **argv) {
+@@ -1818,6 +1818,10 @@ int parse_options(int argc, char **argv) {
+   }
  #endif
    config.airplay_statusflags |= 1 << 2; // Audio cable is attached
 +  const char *home_control = getenv("SPS_EXPERIMENTAL_HOME_CONTROL");
@@ -104,3 +119,19 @@ index 147d3d0..ff7370d 100644
 +    config.airplay_statusflags |= 1 << 10; // DeviceWasSetupForHKAccessControl
    if (config.password != NULL) {
      config.airplay_statusflags |= 1 << 7; // Password required
+   }
+@@ -1977,8 +1981,12 @@ int parse_options(int argc, char **argv) {
+   result[8] |= 0x80;
+
+   char *psi_uuid = xmalloc(UUID_STR_LEN + 1); // leave space for the NUL at the end
+-  // Produces a UUID string at uuid consisting of upper-case letters, as Apple devices do
+-  uuid_unparse_upper(result, psi_uuid);
++  const char *legacy_psi = getenv("SPS_LEGACY_PSI");
++  if (legacy_psi != NULL && strcmp(legacy_psi, "1") == 0) {
++    uuid_unparse_lower(result, psi_uuid);
++  } else {
++    uuid_unparse_upper(result, psi_uuid);
++  }
+   config.airplay_psi = psi_uuid;
+
+   debug(3, "size of pk is %zu.", sizeof(config.airplay_pk));

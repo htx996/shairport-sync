@@ -1,6 +1,8 @@
+diff --git a/player.c b/player.c
+index c103822..673a04c 100644
 --- a/player.c
 +++ b/player.c
-@@ -111,6 +111,7 @@
+@@ -112,6 +112,7 @@
  #endif
 
  #include "loudness.h"
@@ -8,7 +10,7 @@
 
  #include "activity_monitor.h"
 
-@@ -3806,6 +3807,12 @@
+@@ -3813,6 +3887,12 @@ void *player_thread_func(void *arg) {
 
    pthread_cleanup_push(player_thread_cleanup_handler, arg); // undo what's been done so far
 
@@ -21,11 +23,10 @@
    // stop looking elsewhere for DACP stuff
    int oldState;
    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &oldState);
-@@ -4092,6 +4099,17 @@
-             }
+@@ -4101,6 +4201,17 @@ void *player_thread_func(void *arg) {
 
              inbuflength = (inframe->length) * conn->output_sample_ratio;
-+
+
 +            if (conn->input_num_channels == 2 &&
 +                CHANNELS_FROM_ENCODED_FORMAT(config.current_output_configuration) == 2) {
 +              if (conn->first_packet_timestamp == inframe->timestamp)
@@ -36,13 +37,14 @@
 +            } else {
 +              live_eq.rate = 0;
 +            }
-
++
              // We have a frame of data. We need to see if we want to add or remove a frame from
              // it to keep in sync. So we calculate the timing error for the first frame in the
-@@ -5179,6 +5197,7 @@
+             // DAC. If it's ahead of time, we add one audio frame to this frame to delay a
+@@ -5194,6 +5324,7 @@ void *player_thread_func(void *arg) {
    }
 
-   debug(1, "\"Normal\" player thread exist will never happen.");
+   debug_conn(1, conn, "\"Normal\" player thread exist will never happen.");
 +  pthread_cleanup_pop(1); // stop live EQ reader before releasing the player
    pthread_cleanup_pop(1); // pop the cleanup handler
                            //  debug(1, "This should never be called either.");

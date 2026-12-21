@@ -16,6 +16,7 @@ harness = r"""
 #define CONFIG_METADATA 1
 #define CONFIG_CONVOLUTION 1
 #define debug(...) ((void)0)
+#define debug_conn(...) ((void)0)
 #define SSRC_NONE 0
 #define get_ssrc_block_length(ssrc) 1024
 #define ssrc_is_aac(ssrc) 0

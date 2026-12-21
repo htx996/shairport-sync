@@ -3,38 +3,25 @@ name: Build and publish Docker images
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish the tested stable images (main or release tag)
+        description: Publish both tested images from current main
         type: boolean
         default: false
-      publish_homekit:
-        description: Publish the tested HomeKit receiver with a versioned tag
-        type: boolean
-        default: false
-      publish_xrun:
-        description: Publish the tested ALSA XRUN receiver to airplay:latest
-        type: boolean
-        default: false
-      promote_homekit_latest:
-        description: Promote the tested homekit-5f9cdc3f image to airplay:latest
-        type: boolean
-        default: false
-      sync_panel_version:
-        description: Synchronize airplay-panel:latest to the current HomeKit receiver version
-        type: boolean
-        default: false
-
+      receiver_digest:
+        description: Expected current airplay latest digest (required to publish)
+        type: string
+      panel_digest:
+        description: Expected current airplay-panel latest digest (required to publish)
+        type: string
 permissions:
   contents: read
 
 jobs:
   test:
     name: WebUI and compose tests
-    if: github.event_name != 'workflow_dispatch' || (!inputs.promote_homekit_latest && !inputs.sync_panel_version)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -47,15 +34,15 @@ jobs:
       - run: bash -n build/entrypoint.sh && bash -n build/smoke-test.sh
 
   docker:
-    name: Build and smoke test (${{ matrix.channel }})
+    name: Build and smoke test
     runs-on: ubuntu-latest
     needs: test
-    strategy:
-      fail-fast: false
-      matrix:
-        channel: ${{ fromJSON(github.event_name == 'pull_request' && '["stable","experimental"]' || (github.event_name == 'workflow_dispatch' && (inputs.publish_homekit || inputs.publish_xrun) && '["experimental"]') || '["stable"]') }}
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && 'dockerhub-airplay-latest' || github.run_id }}
+      cancel-in-progress: false
+    timeout-minutes: 35
     env:
-      CHANNEL: ${{ matrix.channel }}
+      CHANNEL: stable
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -65,13 +52,11 @@ jobs:
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json
-          import os
           import re
           from pathlib import Path
 
           versions = json.loads(Path("upstream-versions.json").read_text())
-          experimental = os.environ["CHANNEL"] == "experimental"
-          target = "shairport_sync_experimental" if experimental else "shairport_sync"
+          target = "shairport_sync"
           for output, key in (("shairport_sync_ref", target), ("nqptp_ref", "nqptp")):
               revision = versions[key]["commit"]
               if not re.fullmatch(r"[0-9a-f]{40}", revision):
@@ -90,14 +75,13 @@ jobs:
           file: build/Dockerfile
           platforms: linux/amd64
           load: true
-          tags: airplay-ci:${{ matrix.channel }}
+          labels: |
+            org.opencontainers.image.version=${{ steps.upstream.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          tags: airplay-ci:stable
           build-args: |
             SHAIRPORT_SYNC_REF=${{ steps.upstream.outputs.shairport_sync_ref }}
             NQPTP_REF=${{ steps.upstream.outputs.nqptp_ref }}
-            ENABLE_MRP_RELAY=1
-            APPLE_HOME_PSI_UPPERCASE=1
-            APPLE_HOME_CONTROL_EXPERIMENT=${{ matrix.channel == 'experimental' && '1' || '0' }}
-
       - name: Build WebUI image
         uses: docker/build-push-action@v6
         with:
@@ -105,15 +89,18 @@ jobs:
           file: webui/Dockerfile
           platforms: linux/amd64
           load: true
-          tags: airplay-panel-ci:${{ matrix.channel }}
+          labels: |
+            org.opencontainers.image.version=${{ steps.upstream.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          tags: airplay-panel-ci:stable
           build-args: |
             SHAIRPORT_SYNC_VERSION=${{ steps.upstream.outputs.version }}
 
       - name: Test built images
         env:
           UPSTREAM_VERSION: ${{ steps.upstream.outputs.version }}
-          CHECK_HOME_CONTROL_EXPERIMENT: ${{ matrix.channel == 'experimental' && '1' || '0' }}
-          LEGACY_RECEIVER: ${{ (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && (inputs.publish_homekit || inputs.publish_xrun))) && 'hanfu1997/airplay@sha256:fae1cb04c8ed416f1eedcb480f748e34d71fbcc396f5ba8da2bebeec378db569' || '' }}
+          CHECK_HOME_CONTROL_EXPERIMENT: "1"
+          LEGACY_RECEIVER: hanfu1997/airplay@sha256:370e5456e54c55b19d216f5164749fea9c7b6a8dbf268efe8861396532400b55
         run: bash build/smoke-test.sh "airplay-ci:$CHANNEL" "airplay-panel-ci:$CHANNEL" "$UPSTREAM_VERSION"
 
       - name: Export test images
@@ -124,180 +111,7 @@ jobs:
         if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@v4
         with:
-          name: nas-${{ matrix.channel }}
-          path: ${{ matrix.channel }}-images.tar.gz
+          name: nas-stable
+          path: stable-images.tar.gz
           compression-level: 0
           retention-days: 7
-
-      - name: Publish tested images
-        if: >-
-          (matrix.channel == 'stable' &&
-           (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)) &&
-           (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) ||
-          (matrix.channel == 'experimental' && github.event_name == 'workflow_dispatch' &&
-           (inputs.publish_homekit || (inputs.publish_xrun && github.ref == 'refs/heads/fix/alsa-xrun-recovery')))
-        env:
-          PUBLISH_XRUN: ${{ inputs.publish_xrun && github.ref == 'refs/heads/fix/alsa-xrun-recovery' }}
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-          DOCKERHUB_NAMESPACE: ${{ secrets.DOCKERHUB_NAMESPACE }}
-        run: |
-          set -euo pipefail
-          if [[ -z "$DOCKERHUB_USERNAME" || -z "$DOCKERHUB_TOKEN" ]]; then
-            echo "::error::Docker Hub credentials are missing; the tested images were not published."
-            exit 1
-          fi
-          namespace="${DOCKERHUB_NAMESPACE:-$DOCKERHUB_USERNAME}"
-          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
-          if [[ "$PUBLISH_XRUN" == true ]]; then
-            receiver="docker.io/hanfu1997/airplay"
-            previous=sha256:9b4147431ee8c07e96b088c583520ab12446548d27332c684056386a27d8cd3e
-            release="$receiver:alsa-xrun-${GITHUB_SHA:0:8}"
-            digest() {
-              docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$1"
-            }
-            test "$(digest "$receiver:homekit-5f9cdc3f")" = "$previous"
-            docker tag airplay-ci:experimental "$release"
-            docker push "$release"
-            candidate=$(digest "$release")
-            [[ "$candidate" == sha256:* ]]
-            current=$(digest "$receiver:latest")
-            if [[ "$current" != "$candidate" ]]; then
-              test "$current" = "$previous"
-              docker buildx imagetools create --prefer-index=false --tag "$receiver:latest" "$receiver@$candidate"
-            fi
-            test "$(digest "$receiver:latest")" = "$candidate"
-            printf 'Published `%s` and `%s:latest`; rollback `%s:homekit-5f9cdc3f`\n' \
-              "$release" "$receiver" "$receiver" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          if [[ "$CHANNEL" == experimental ]]; then
-            image="$namespace/airplay:homekit-${GITHUB_SHA:0:8}"
-            docker tag airplay-ci:experimental "$image"
-            docker push "$image"
-            printf 'Published `%s`\n' "$image" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          tags=("${GITHUB_SHA:0:7}")
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            tags+=("$GITHUB_REF_NAME")
-          else
-            tags+=(latest)
-          fi
-          for tag in "${tags[@]}"; do
-            docker tag airplay-ci:stable "$namespace/airplay:$tag"
-            docker tag airplay-panel-ci:stable "$namespace/airplay-panel:$tag"
-            docker push "$namespace/airplay:$tag"
-            docker push "$namespace/airplay-panel:$tag"
-          done
-
-  promote-homekit:
-    name: Promote the verified HomeKit receiver
-    if: >-
-      github.event_name == 'workflow_dispatch' && inputs.promote_homekit_latest &&
-      !inputs.sync_panel_version && github.ref == 'refs/heads/release/homekit-9d60a552'
-    runs-on: ubuntu-latest
-    env:
-      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-      RECEIVER: docker.io/hanfu1997/airplay
-      CANDIDATE: sha256:9b4147431ee8c07e96b088c583520ab12446548d27332c684056386a27d8cd3e
-      PREVIOUS: sha256:3c8596ad49f0e4a99b99b2937b2afd46b882b40c44d05b314679d764ddc8a39e
-    steps:
-      - uses: docker/setup-buildx-action@v3
-      - name: Verify and retag the existing manifest
-        run: |
-          set -euo pipefail
-          : "${DOCKERHUB_USERNAME:?Missing Docker Hub username}"
-          : "${DOCKERHUB_TOKEN:?Missing Docker Hub token}"
-          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
-          digest() {
-            docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$1"
-          }
-          test "$(digest "$RECEIVER:homekit-5f9cdc3f")" = "$CANDIDATE"
-          test "$(digest "$RECEIVER:home-psi-a9309fd")" = "$PREVIOUS"
-          current=$(digest "$RECEIVER:latest")
-          if [[ "$current" != "$CANDIDATE" ]]; then
-            if [[ "$current" != "$PREVIOUS" ]]; then
-              printf '::error::Unexpected latest digest %s\n' "$current"
-              exit 1
-            fi
-            docker buildx imagetools create --prefer-index=false --tag "$RECEIVER:latest" "$RECEIVER@$CANDIDATE"
-          fi
-          test "$(digest "$RECEIVER:latest")" = "$CANDIDATE"
-          printf 'Verified `%s:latest` at `%s`\n' "$RECEIVER" "$CANDIDATE" >> "$GITHUB_STEP_SUMMARY"
-
-  sync-panel-version:
-    name: Sync and verify the panel version
-    if: >-
-      github.event_name == 'workflow_dispatch' && inputs.sync_panel_version &&
-      !inputs.promote_homekit_latest && github.ref == 'refs/heads/release/homekit-9d60a552'
-    runs-on: ubuntu-latest
-    env:
-      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-      RECEIVER: docker.io/hanfu1997/airplay
-      RECEIVER_DIGEST: sha256:9b4147431ee8c07e96b088c583520ab12446548d27332c684056386a27d8cd3e
-      PANEL: docker.io/hanfu1997/airplay-panel
-      PREVIOUS_PANEL: sha256:2b9baacf155c58a1eabac1e7c304e7861e612d8836898f2de51d1ffb7e6e0178
-    steps:
-      - uses: docker/setup-buildx-action@v3
-      - name: Build and test the panel with the receiver version
-        id: panel
-        run: |
-          set -euo pipefail
-          digest() {
-            docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$1"
-          }
-          test "$(digest "$RECEIVER:latest")" = "$RECEIVER_DIGEST"
-          test "$(digest "$PANEL:a4d8de1")" = "$PREVIOUS_PANEL"
-          reported=$(docker run --rm --entrypoint shairport-sync "$RECEIVER@$RECEIVER_DIGEST" -V)
-          [[ "$reported" == *-AirPlay2-* ]]
-          version=${reported%%-AirPlay2-*}
-          version=${version%-dirty}
-          [[ "$version" =~ ^[0-9][0-9A-Za-z._-]{0,31}$ ]]
-          printf 'Receiver version %s\n' "$version"
-
-          base="$PANEL@$PREVIOUS_PANEL"
-          docker pull "$base"
-          docker build --platform linux/amd64 --build-arg "SHAIRPORT_SYNC_VERSION=$version" -t panel-version-ci - <<EOF
-          FROM $base
-          ARG SHAIRPORT_SYNC_VERSION
-          ENV SHAIRPORT_SYNC_VERSION=\$SHAIRPORT_SYNC_VERSION
-          EOF
-          test "$(docker image inspect --format '{{json .RootFS.Layers}}' "$base")" = \
-            "$(docker image inspect --format '{{json .RootFS.Layers}}' panel-version-ci)"
-
-          cleanup() { docker rm -f panel-version-ci >/dev/null 2>&1 || true; }
-          trap cleanup EXIT
-          docker run -d --name panel-version-ci -p 127.0.0.1::8099 \
-            -e PANEL_PASSWORD=test-panel-version panel-version-ci
-          endpoint=$(docker port panel-version-ci 8099/tcp)
-          for attempt in {1..20}; do
-            if state=$(curl -fsS --max-time 2 --user admin:test-panel-version "http://$endpoint/api/state"); then
-              break
-            fi
-            sleep 1
-          done
-          jq -e --arg expected "$version" '.version == $expected' <<< "$state"
-          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
-
-      - name: Publish the verified panel
-        env:
-          RECEIVER_VERSION: ${{ steps.panel.outputs.version }}
-        run: |
-          set -euo pipefail
-          printf '%s' "${DOCKERHUB_TOKEN:?Missing Docker Hub token}" | \
-            docker login --username "${DOCKERHUB_USERNAME:?Missing Docker Hub username}" --password-stdin
-          digest() {
-            docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$1"
-          }
-          test "$(digest "$RECEIVER:latest")" = "$RECEIVER_DIGEST"
-          test "$(digest "$PANEL:latest")" = "$PREVIOUS_PANEL"
-          release="$PANEL:sync-$RECEIVER_VERSION"
-          for tag in "$release" "$PANEL:latest"; do
-            docker tag panel-version-ci "$tag"
-            docker push "$tag"
-          done
-          test "$(digest "$release")" = "$(digest "$PANEL:latest")"
-          printf 'Panel version `%s` published as `%s:latest`\n' "$RECEIVER_VERSION" "$PANEL" >> "$GITHUB_STEP_SUMMARY"

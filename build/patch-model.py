@@ -23,9 +23,9 @@ def replace(path, old, new, expected):
 
 replace(
     root / "shairport.c",
-    '\n  config.model = strdup("ShairportSync");',
+    '\n  config.model = xstrdup("ShairportSync");',
     '\n  const char *sps_model = getenv("SPS_MODEL");\n'
-    '  config.model = strdup((sps_model && *sps_model) ? sps_model : "ShairportSync");',
+    '  config.model = xstrdup((sps_model && *sps_model) ? sps_model : "ShairportSync");',
     1,
 )
 

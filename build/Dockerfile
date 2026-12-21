@@ -3,12 +3,9 @@
 FROM debian:bookworm-slim AS builder
 
 ARG TARGETARCH=amd64
-ARG SHAIRPORT_SYNC_REF=master
-ARG NQPTP_REF=main
+ARG SHAIRPORT_SYNC_REF=43e54632377e80e9486aa09a9cadcc057bf50c3e
+ARG NQPTP_REF=ab8fb67483411640fd7f1e193889482f2421c37c
 ARG RAOP_AM_MODEL=""
-ARG ENABLE_MRP_RELAY=0
-ARG APPLE_HOME_PSI_UPPERCASE=0
-ARG APPLE_HOME_CONTROL_EXPERIMENT=0
 
 RUN set -eux; \
     if [ "$TARGETARCH" != "amd64" ]; then \
@@ -57,12 +54,10 @@ RUN set -eux; \
     make -j"$(nproc)"; \
     make DESTDIR=/opt/root install
 
-COPY build/test-ap2-seek.py build/patches/ap2-seek-resume.patch /src/
+COPY build/test-ap2-seek.py /src/
 COPY build/test-ap2-stream.py build/patches/ap2-buffered-timeline.patch /src/
-COPY build/patches/ap2-seek-anchor.patch /src/
 COPY build/live-eq.h build/test-live-eq.c build/patches/live-eq.patch /src/
 COPY build/patch-model.py build/nas-device-id.h /src/
-COPY build/patches/601ec0d-apple-home-psi.patch /src/
 COPY build/patches/2181-homekit-control.patch build/test-homekit-identity.c /src/
 COPY build/patches/alsa-recover-xrun-before-write.patch build/test-alsa-xrun.py /src/
 
@@ -70,27 +65,18 @@ RUN set -eux; \
     git clone https://github.com/mikebrady/shairport-sync.git; \
     cd shairport-sync; \
     git checkout "$SHAIRPORT_SYNC_REF"; \
-    git apply /src/ap2-seek-resume.patch; \
     cp /src/live-eq.h .; \
     git apply /src/live-eq.patch; \
     git apply /src/ap2-buffered-timeline.patch; \
-    git apply /src/ap2-seek-anchor.patch; \
     python3 /src/test-ap2-seek.py .; \
     python3 /src/test-ap2-stream.py .; \
     cc -O2 -Wall -Wextra -Werror -pthread /src/test-live-eq.c -lm -o /tmp/test-live-eq; \
     /tmp/test-live-eq; \
     git apply /src/alsa-recover-xrun-before-write.patch; \
     python3 /src/test-alsa-xrun.py audio_alsa.c; \
-    if [ "$APPLE_HOME_PSI_UPPERCASE" = 1 ]; then \
-      git apply /src/601ec0d-apple-home-psi.patch; \
-    fi; \
-    if [ "$APPLE_HOME_CONTROL_EXPERIMENT" = 1 ]; then \
-      git apply /src/2181-homekit-control.patch; \
-    fi; \
+    git apply /src/2181-homekit-control.patch; \
     cp /src/nas-device-id.h .; \
     python3 /src/patch-model.py . "$RAOP_AM_MODEL"; \
-    set --; \
-    if [ "$ENABLE_MRP_RELAY" = 1 ]; then set -- --with-mrp-relay; fi; \
     autoreconf -fi; \
     ./configure --prefix=/usr --sysconfdir=/etc \
       --with-alsa \
@@ -102,14 +88,12 @@ RUN set -eux; \
       --with-metadata \
       --with-metadata-pipe \
       --with-dbus-interface \
-      --with-mpris-interface "$@"; \
+      --with-mpris-interface --with-mrp-relay; \
     make -j"$(nproc)"; \
-    if [ "$APPLE_HOME_CONTROL_EXPERIMENT" = 1 ]; then \
-      cc -DCONFIG_GCRYPT -pthread -I. /src/test-homekit-identity.c \
+    cc -DCONFIG_GCRYPT -pthread -I. /src/test-homekit-identity.c \
         lib_pair_ap.a $(pkg-config --cflags --libs libgcrypt libsodium libplist-2.0) \
         -o /tmp/test-homekit-identity; \
-      /tmp/test-homekit-identity; \
-    fi; \
+    /tmp/test-homekit-identity; \
     make DESTDIR=/opt/root install
 
 FROM debian:bookworm-slim AS runtime

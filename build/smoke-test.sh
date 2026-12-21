@@ -99,7 +99,7 @@ PY
 }
 
 if [[ -n "${LEGACY_RECEIVER:-}" ]]; then
-  echo "Record the published 5.6.3 receiver identity before upgrading its config directory"
+  echo "Record the previously published receiver identity before upgrading its config directory"
   run_receiver "$LEGACY_RECEIVER"
   baseline_record=$(retry read_airplay_record)
   baseline_identity=$(airplay_identity <<< "$baseline_record")
@@ -119,7 +119,7 @@ echo "Compare the AirPlay 2 Bonjour psi to RTSP /info"
 check_airplay_info "$identity" 0
 if [[ -n "${LEGACY_RECEIVER:-}" ]]; then
   echo "Compare deviceid, pi, pk and the psi UUID across the upgrade"
-  test "$baseline_identity" = "$(legacy_psi_identity <<< "$identity")"
+  test "$(legacy_psi_identity <<< "$baseline_identity")" = "$(legacy_psi_identity <<< "$identity")"
   docker exec "$receiver" cat /config/airplay-device-id | cmp "$test_dir/airplay-device-id-before" -
 fi
 raop=$(docker exec -e DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/shairport-sync/system-bus "$receiver" timeout 4 avahi-browse -prt _raop._tcp)

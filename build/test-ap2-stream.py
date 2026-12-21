@@ -33,6 +33,7 @@ stub = r"""
 #include "utilities/mod23.h"
 #include "utilities/buffered_read.h"
 #define debug(...) ((void)0)
+#define debug_conn(...) ((void)0)
 #define debug_print_buffer(...) ((void)0)
 #define MAX_DEFERRED_FLUSH_REQUESTS 2
 #define SSRC_NONE 0
