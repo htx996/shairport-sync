@@ -31,7 +31,7 @@ jobs:
       - run: python -m pip install -r webui/requirements.txt pytest
       - run: PYTHONPATH=webui pytest -q webui/test_conf.py
       - run: docker compose config --quiet
-      - run: bash -n build/entrypoint.sh && bash -n build/smoke-test.sh
+      - run: bash -n build/entrypoint.sh && bash -n build/smoke-test.sh && bash -n build/publish-tested.sh
 
   docker:
     name: Build and smoke test
@@ -82,6 +82,7 @@ jobs:
           build-args: |
             SHAIRPORT_SYNC_REF=${{ steps.upstream.outputs.shairport_sync_ref }}
             NQPTP_REF=${{ steps.upstream.outputs.nqptp_ref }}
+
       - name: Build WebUI image
         uses: docker/build-push-action@v6
         with:
@@ -104,14 +105,24 @@ jobs:
         run: bash build/smoke-test.sh "airplay-ci:$CHANNEL" "airplay-panel-ci:$CHANNEL" "$UPSTREAM_VERSION"
 
       - name: Export test images
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/update/')
         run: docker save "airplay-ci:$CHANNEL" "airplay-panel-ci:$CHANNEL" | gzip -1 > "$CHANNEL-images.tar.gz"
 
       - name: Upload test images for NAS verification
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/update/')
         uses: actions/upload-artifact@v4
         with:
           name: nas-stable
           path: stable-images.tar.gz
           compression-level: 0
           retention-days: 7
+
+      - name: Publish verified pair with rollback tags
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main' && github.repository == 'htx996/shairport-sync'
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          RECEIVER_DIGEST: ${{ inputs.receiver_digest }}
+          PANEL_DIGEST: ${{ inputs.panel_digest }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash build/publish-tested.sh

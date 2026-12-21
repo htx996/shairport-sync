@@ -3,8 +3,8 @@
 FROM debian:bookworm-slim AS builder
 
 ARG TARGETARCH=amd64
-ARG SHAIRPORT_SYNC_REF=43e54632377e80e9486aa09a9cadcc057bf50c3e
-ARG NQPTP_REF=ab8fb67483411640fd7f1e193889482f2421c37c
+ARG SHAIRPORT_SYNC_REF
+ARG NQPTP_REF
 ARG RAOP_AM_MODEL=""
 
 RUN set -eux; \
@@ -44,11 +44,14 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
+COPY upstream-versions.json /src/
 
 RUN set -eux; \
     git clone https://github.com/mikebrady/nqptp.git; \
     cd nqptp; \
-    git checkout "$NQPTP_REF"; \
+    locked=$(python3 -c 'import json; print(json.load(open("/src/upstream-versions.json"))["nqptp"]["commit"])'); \
+    test "${NQPTP_REF:-$locked}" = "$locked"; \
+    git checkout --detach "$locked"; \
     autoreconf -fi; \
     ./configure --prefix=/usr; \
     make -j"$(nproc)"; \
@@ -64,7 +67,9 @@ COPY build/patches/alsa-recover-xrun-before-write.patch build/test-alsa-xrun.py 
 RUN set -eux; \
     git clone https://github.com/mikebrady/shairport-sync.git; \
     cd shairport-sync; \
-    git checkout "$SHAIRPORT_SYNC_REF"; \
+    locked=$(python3 -c 'import json; print(json.load(open("/src/upstream-versions.json"))["shairport_sync"]["commit"])'); \
+    test "${SHAIRPORT_SYNC_REF:-$locked}" = "$locked"; \
+    git checkout --detach "$locked"; \
     cp /src/live-eq.h .; \
     git apply /src/live-eq.patch; \
     git apply /src/ap2-buffered-timeline.patch; \

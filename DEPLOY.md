@@ -375,7 +375,7 @@ docker logs --tail=80 airplay | grep 'avahi mode'
 
 #### 试验 `pi` 配对标识和 HomeKit 状态位
 
-`nas-experimental` 接收器包含 #2181 后续实验。给独立测试接收器设置 `SPS_EXPERIMENTAL_HOME_CONTROL=1`，启动时会公布 HomeKit 状态 bit 10，`pair-setup` 和 `pair-verify` 会使用 `pi` 作为协议标识。签名密钥和 Bonjour `pk` 沿用原设备 ID 派生方式。实验开关默认关闭，稳定通道保持原行为。
+5.9 正式版默认包含 MRP Relay 和大写 psi，保留 #2181 可选实验。给独立测试接收器设置 `SPS_EXPERIMENTAL_HOME_CONTROL=1`，启动时会公布 HomeKit 状态 bit 10，`pair-setup` 和 `pair-verify` 会使用 `pi` 作为协议标识。签名密钥和 Bonjour `pk` 沿用原设备 ID 派生方式。实验开关默认关闭，稳定通道保持原行为。
 
 使用独立配置目录和新的设备身份测试，避免改动原有家庭条目。验证时由家庭中枢 HomePod 发起播放，查看家庭 App 是否出现封面和控件，并检查播放／暂停与音量。切换已有接收器的协议标识仍可能需要重新添加家庭条目。 [维护者实验反馈](https://github.com/mikebrady/shairport-sync/discussions/2181#discussioncomment-20314530)
 
